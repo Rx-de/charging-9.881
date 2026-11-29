@@ -52,6 +52,7 @@ object BatteryHelper {
     private var smoothedWatt: Double? = null
     private var lastSmoothedPlugged: Boolean? = null
     private var lastSmoothedDischarging: Boolean? = null
+    private var lastStateFlipMs = 0L
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -229,17 +230,22 @@ object BatteryHelper {
         val rawSignedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
         val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
 
-        // Smooth with balanced alpha: stable on plug-in, responsive on real changes.
+        // Smooth with stable transition on plug/cable state changes.
         val stateFlipped = lastSmoothedPlugged != isPlugged || lastSmoothedDischarging != isDischargingState
+        val nowMs = SystemClock.elapsedRealtime()
+        if (stateFlipped) lastStateFlipMs = nowMs
+        val settling = lastStateFlipMs != 0L && (nowMs - lastStateFlipMs) < 5000L
+
         val rawAbsWatt = abs(rawWatt)
         val deltaAmp = abs(rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
         val deltaWatt = abs(rawWatt - (smoothedWatt ?: rawWatt))
         val alpha = when {
-            stateFlipped -> 0.40
-            !isPlugged -> 0.55
-            deltaAmp > 1.2 || deltaWatt > 5.0 -> 0.55
-            rawAbsWatt > 15.0 -> 0.45
-            else -> 0.35
+            stateFlipped -> 0.20
+            settling -> 0.25
+            !isPlugged -> 0.40
+            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.45
+            rawAbsWatt > 15.0 -> 0.35
+            else -> 0.25
         }
         smoothedAmp = (smoothedAmp ?: rawSignedAmp) + alpha * (rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
         smoothedWatt = (smoothedWatt ?: rawWatt) + alpha * (rawWatt - (smoothedWatt ?: rawWatt))
