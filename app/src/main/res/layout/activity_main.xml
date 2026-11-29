@@ -144,7 +144,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Tegangan Charger / PPS"
+                    android:text="Daya USB / PPS"
                     android:textColor="#8A94A6"
                     android:textSize="12sp" />
 
