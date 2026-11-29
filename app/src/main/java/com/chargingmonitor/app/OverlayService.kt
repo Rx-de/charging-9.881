@@ -249,7 +249,14 @@ class OverlayService : Service() {
 
     private fun renderOverlay(info: BatteryHelper.BatteryData) {
         try {
-            tvStatus.text = "● ${info.statusLabel}"
+            val icon = when (info.statusLabel) {
+                "CHARGING" -> "⚡"
+                "DISCHARGING" -> "−"
+                "BYPASS" -> "⏸"
+                "FULL" -> "⚡"
+                else -> "●"
+            }
+            tvStatus.text = "$icon ${info.statusLabel}"
             tvWatt.text = String.format("%.2f W", info.watt)
             when (info.statusLabel) {
                 "CHARGING" -> tvWatt.setTextColor(Color.parseColor("#00E676"))
