@@ -234,21 +234,36 @@ object BatteryHelper {
         val stateFlipped = lastSmoothedPlugged != isPlugged || lastSmoothedDischarging != isDischargingState
         val nowMs = SystemClock.elapsedRealtime()
         if (stateFlipped) lastStateFlipMs = nowMs
-        val settling = lastStateFlipMs != 0L && (nowMs - lastStateFlipMs) < 5000L
+        val settling = lastStateFlipMs != 0L && (nowMs - lastStateFlipMs) < 8000L
 
+        val prevAmp = smoothedAmp ?: rawSignedAmp
+        val prevWatt = smoothedWatt ?: rawWatt
         val rawAbsWatt = abs(rawWatt)
-        val deltaAmp = abs(rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
-        val deltaWatt = abs(rawWatt - (smoothedWatt ?: rawWatt))
+        val deltaAmp = abs(rawSignedAmp - prevAmp)
+        val deltaWatt = abs(rawWatt - prevWatt)
         val alpha = when {
-            stateFlipped -> 0.20
-            settling -> 0.25
-            !isPlugged -> 0.40
-            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.45
-            rawAbsWatt > 15.0 -> 0.35
-            else -> 0.25
+            stateFlipped -> 0.12
+            settling -> 0.18
+            !isPlugged -> 0.35
+            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.40
+            rawAbsWatt > 15.0 -> 0.30
+            else -> 0.22
         }
-        smoothedAmp = (smoothedAmp ?: rawSignedAmp) + alpha * (rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
-        smoothedWatt = (smoothedWatt ?: rawWatt) + alpha * (rawWatt - (smoothedWatt ?: rawWatt))
+        var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
+        var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
+
+        // Cap per-tick change during settling to prevent visible spikes on plug/unplug.
+        if (settling || stateFlipped) {
+            val maxWattStep = 2.5
+            val maxAmpStep = 0.6
+            val wattDiff = nextWatt - prevWatt
+            val ampDiff = nextAmp - prevAmp
+            if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
+            if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
+        }
+
+        smoothedAmp = nextAmp
+        smoothedWatt = nextWatt
         lastSmoothedPlugged = isPlugged
         lastSmoothedDischarging = isDischargingState
 
