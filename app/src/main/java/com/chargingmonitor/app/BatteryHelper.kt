@@ -322,11 +322,22 @@ object BatteryHelper {
             val stableLowPowerState = stableDischarging || stableNotCharging
 
             if (isUsbPc) {
-                bypassLocked = false
                 highPowerStartMs = 0L
-                lowPowerStartMs = 0L
-                notChargingStartMs = 0L
-                statusLabel = if (stableDischarging) "DISCHARGING" else "CHARGING"
+                // Samsung "pause USB PD" may still be reported as USB plugged; allow inferred bypass here.
+                val likelyUsbPcBypass = pct < 95 && stableLowPowerState &&
+                    (ampMagnitude <= 0.25 || absWatt <= 1.2)
+                if (likelyUsbPcBypass) {
+                    if (lowPowerStartMs == 0L) lowPowerStartMs = now
+                    if (now - lowPowerStartMs >= 1500L) bypassLocked = true
+                } else {
+                    bypassLocked = false
+                    lowPowerStartMs = 0L
+                }
+                statusLabel = when {
+                    bypassLocked -> "BYPASS"
+                    stableDischarging -> "DISCHARGING"
+                    else -> "CHARGING"
+                }
             } else if (hwPassThrough) {
                 bypassLocked = true
                 statusLabel = "BYPASS"
