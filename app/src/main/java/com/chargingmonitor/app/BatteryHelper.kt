@@ -1,4 +1,4 @@
-﻿package com.chargingmonitor.app
+package com.chargingmonitor.app
 
 import android.content.Context
 import android.content.Intent
@@ -83,8 +83,12 @@ object BatteryHelper {
 
     fun isShizukuAvailable(): Boolean {
         return try {
-            Shizuku.pingBinder() &&
-                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            if (!Shizuku.pingBinder()) return false
+            val granted = try { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED } catch (_: Throwable) { false }
+            if (granted) return true
+            // Some Samsung/Shizuku setups may allow shell command even if app permission check is flaky; probe lightly.
+            val probe = runShizukuCommandRaw("id")
+            probe?.contains("uid=") == true
         } catch (_: Throwable) {
             false
         }
@@ -110,9 +114,9 @@ object BatteryHelper {
         }
     }
 
-    private fun runShizukuCommand(cmd: String): String? {
+    private fun runShizukuCommandRaw(cmd: String): String? {
         return try {
-            if (!isShizukuAvailable()) return null
+            if (!Shizuku.pingBinder()) return null
             val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
                 Array<String>::class.java,
@@ -127,6 +131,15 @@ object BatteryHelper {
             try { process.javaClass.getMethod("waitFor").invoke(process) } catch (_: Exception) {}
             try { process.javaClass.getMethod("destroy").invoke(process) } catch (_: Exception) {}
             out.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun runShizukuCommand(cmd: String): String? {
+        return try {
+            if (!isShizukuAvailable()) return null
+            runShizukuCommandRaw(cmd)
         } catch (_: Throwable) {
             null
         }
@@ -405,17 +418,18 @@ object BatteryHelper {
             if (dump != null) {
                 for (line in dump.lines()) {
                     val trimmed = line.trim()
-                    if (bhPercent == null && (trimmed.startsWith("mSavedBatteryAsoc:") || trimmed.startsWith("battery_asoc:"))) {
-                        val v = trimmed.substringAfter(":").trim().toIntOrNull()
-                        if (v != null && v in 1..100) bhPercent = v
+                    val value = trimmed.substringAfter(":", "").trim()
+                        .removePrefix("[").removeSuffix("]")
+                        .trim().filter { it.isDigit() || it == '-' }.toIntOrNull()
+                    if (bhPercent == null && (trimmed.startsWith("mSavedBatteryAsoc:") || trimmed.startsWith("battery_asoc:") || trimmed.startsWith("ASOC:"))) {
+                        if (value != null && value in 1..100) bhPercent = value
                     }
-                    if (cycles == null && (trimmed.startsWith("mSavedBatteryUsage:") || trimmed.startsWith("battery_cycle:") || trimmed.startsWith("cycle_count:"))) {
-                        val v = trimmed.substringAfter(":").trim().toIntOrNull()
-                        if (v != null && v > 0) cycles = v
+                    // mSavedBatteryUsage on Samsung is not a reliable full charge-cycle count; skip ambiguous fields.
+                    if (cycles == null && (trimmed.startsWith("cycle_count:") || trimmed.startsWith("battery_cycle:"))) {
+                        if (value != null && value > 0) cycles = value
                     }
                     if (bhPercent == null && trimmed.lowercase().startsWith("battery health:")) {
-                        val v = trimmed.substringAfter(":").trim().filter { it.isDigit() }.toIntOrNull()
-                        if (v != null && v in 1..100) bhPercent = v
+                        if (value != null && value in 1..100) bhPercent = value
                     }
                 }
             }
