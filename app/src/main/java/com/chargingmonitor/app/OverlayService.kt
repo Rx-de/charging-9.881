@@ -1,4 +1,4 @@
-﻿package com.chargingmonitor.app
+package com.chargingmonitor.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -47,7 +47,6 @@ class OverlayService : Service() {
     private lateinit var tvWatt: TextView
     private lateinit var tvDetails: TextView
     private lateinit var tvLevelTemp: TextView
-    private lateinit var tvDevice: TextView
 
     private var isLocked = false
     private var lastTapTime = 0L
@@ -76,7 +75,6 @@ class OverlayService : Service() {
         tvWatt = overlayView.findViewById(R.id.tvOverlayWatt)
         tvDetails = overlayView.findViewById(R.id.tvOverlayDetails)
         tvLevelTemp = overlayView.findViewById(R.id.tvOverlayLevelTemp)
-        tvDevice = overlayView.findViewById(R.id.tvOverlayDevice)
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -329,7 +327,6 @@ class OverlayService : Service() {
         tvWatt.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLandscape) 15.5f else 17.5f)
         tvDetails.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLandscape) 8.5f else 9.5f)
         tvLevelTemp.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLandscape) 9f else 9.8f)
-        tvDevice.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLandscape) 8f else 8.8f)
     }
 
     private fun loadSavedPosition(orientation: Int) {
@@ -367,7 +364,6 @@ class OverlayService : Service() {
 
             tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
             tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
-            tvDevice.text = info.deviceName
         } catch (_: Exception) {
         }
     }
