@@ -252,7 +252,7 @@ class OverlayService : Service() {
         try {
             val icon = when (info.statusLabel) {
                 "CHARGING" -> "⚡"
-                "DISCHARGING" -> "−"
+                "DISCHARGING" -> "↓"
                 "BYPASS" -> "⏸"
                 "FULL" -> "⚡"
                 else -> "●"
