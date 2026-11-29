@@ -378,7 +378,11 @@ object BatteryHelper {
         val watt = batteryWatt
         val usbWatt = if (isPlugged && rawUsbWatt != null) (smoothedUsbWatt ?: rawUsbWatt) else null
         val vbusText = if (usbWatt != null) {
-            String.format("%.2f W", usbWatt)
+            if (vbusVolt != null) {
+                String.format("%.1fW · %.1fV", usbWatt, vbusVolt)
+            } else {
+                String.format("%.1fW", usbWatt)
+            }
         } else if (vbusVolt != null && isPlugged) {
             String.format("%.2f V", vbusVolt)
         } else {
