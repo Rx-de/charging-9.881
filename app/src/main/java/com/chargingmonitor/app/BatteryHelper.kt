@@ -27,9 +27,12 @@ object BatteryHelper {
         val hasShizuku: Boolean,
         val statusLabel: String,
         val watt: Double,
+        val wattSource: String,
         val voltage: Double,
         val vbusText: String,
         val vbusShort: String,
+        val vbusVolt: Double?,
+        val usbAmp: Double?,
         val currentAmp: Double,
         val currentMa: Int,
         val protocolText: String,
@@ -55,10 +58,94 @@ object BatteryHelper {
     private var lastPluggedState: Boolean? = null
     private var plugChangeMs = 0L
     private var lastSmoothStepMs = 0L
+    private var smoothedDisplayWatt: Double? = null
+
+    private data class UsbReading(
+        val vbusVolt: Double?,
+        val powerVolt: Double?,
+        val amp: Double?
+    )
+
+    private var cachedUsbReading: UsbReading? = null
+    private var lastUsbReadMs = 0L
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
     private var lastDumpsysCheckMs = 0L
+
+    private fun normalizeUsbVoltage(raw: Long): Double = when {
+        raw > 100000 -> raw / 1_000_000.0
+        raw > 100 -> raw / 1000.0
+        else -> raw.toDouble()
+    }
+
+    private fun normalizeUsbCurrent(raw: Long): Double {
+        val value = abs(raw)
+        return when {
+            value >= 100000L -> value / 1_000_000.0
+            value >= 100L -> value / 1000.0
+            else -> value.toDouble()
+        }
+    }
+
+    // Throttled because denied sysfs nodes are retried through su/Shizuku commands.
+    private fun readUsbReadingCached(
+        hasRoot: Boolean,
+        hasShizuku: Boolean,
+        isPlugged: Boolean,
+        nowMs: Long
+    ): UsbReading {
+        if (!isPlugged) return UsbReading(null, null, null)
+        if (lastUsbReadMs != 0L && nowMs - lastUsbReadMs < 2000L) {
+            return cachedUsbReading ?: UsbReading(null, null, null)
+        }
+        lastUsbReadMs = nowMs
+
+        var vbusVolt: Double? = null
+        var powerVolt: Double? = null
+        val voltPaths = arrayOf(
+            "/sys/class/power_supply/usb/voltage_now",
+            "/sys/class/power_supply/main/voltage_now",
+            "/sys/class/power_supply/dc/voltage_now",
+            "/sys/class/power_supply/pd/voltage_now",
+            "/sys/class/power_supply/pps/voltage_now",
+            "/sys/class/power_supply/usb/voltage_max"
+        )
+        for (path in voltPaths) {
+            val raw = readSysfsNode(path, hasRoot, hasShizuku)?.toLongOrNull() ?: continue
+            if (raw <= 0) continue
+            val normalized = normalizeUsbVoltage(raw)
+            if (vbusVolt == null) vbusVolt = normalized
+            // voltage_max is a negotiated ceiling, not the live VBUS used for power.
+            if (!path.contains("voltage_max") && powerVolt == null) powerVolt = normalized
+            if (vbusVolt != null && powerVolt != null) break
+        }
+
+        var amp: Double? = null
+        if (powerVolt != null) {
+            val currentPaths = arrayOf(
+                "/sys/class/power_supply/usb/current_now",
+                "/sys/class/power_supply/usb/input_current_now",
+                "/sys/class/power_supply/pd/current_now",
+                "/sys/class/power_supply/pps/current_now",
+                "/sys/class/power_supply/dc/current_now",
+                "/sys/class/power_supply/battery/input_current_now",
+                "/sys/class/power_supply/main/current_now"
+            )
+            for (path in currentPaths) {
+                val raw = readSysfsNode(path, hasRoot, hasShizuku)?.toLongOrNull() ?: continue
+                val normalized = normalizeUsbCurrent(raw)
+                if (normalized > 0.005) {
+                    amp = normalized
+                    break
+                }
+            }
+        }
+
+        val reading = UsbReading(vbusVolt, powerVolt, amp)
+        cachedUsbReading = reading
+        return reading
+    }
 
     fun deviceName(): String {
         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
@@ -240,49 +327,54 @@ object BatteryHelper {
         if (lastPluggedState != isPlugged) {
             lastPluggedState = isPlugged
             plugChangeMs = nowMs
+            lastUsbReadMs = 0L
+            cachedUsbReading = null
         }
+        val usbReading = readUsbReadingCached(hasRoot, hasShizuku, isPlugged, nowMs)
+        val vbusVolt = usbReading.vbusVolt
+        val powerVolt = usbReading.powerVolt
+        val usbAmp = usbReading.amp
+        val rawUsbWatt = if (isPlugged && powerVolt != null && usbAmp != null && usbAmp > 0) {
+            powerVolt * usbAmp
+        } else {
+            null
+        }
+        val vbusText = if (vbusVolt != null && isPlugged) String.format("%.2f V", vbusVolt) else "N/A"
+        val vbusShort = if (vbusVolt != null && isPlugged) String.format("%.1fV", vbusVolt) else "N/A"
+
         val settling = plugChangeMs != 0L && (nowMs - plugChangeMs) < 12000L
         val canAdvanceRamp = lastSmoothStepMs == 0L || (nowMs - lastSmoothStepMs) >= 900L
+        val displayTargetWatt = rawUsbWatt ?: rawWatt
         if (canAdvanceRamp) {
             lastSmoothStepMs = nowMs
             val prevAmp = smoothedAmp ?: rawSignedAmp
             val prevWatt = smoothedWatt ?: rawWatt
+            val prevDisplayWatt = smoothedDisplayWatt ?: displayTargetWatt
             val alpha = if (settling) 0.08 else 0.12
             var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
             var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
+            var nextDisplayWatt = prevDisplayWatt + alpha * (displayTargetWatt - prevDisplayWatt)
             val maxAmpStep = if (settling) 0.15 else 0.25
             val maxWattStep = if (settling) 0.6 else 1.0
             val ampDiff = nextAmp - prevAmp
             val wattDiff = nextWatt - prevWatt
+            val displayDiff = nextDisplayWatt - prevDisplayWatt
             if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
             if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
+            if (abs(displayDiff) > maxWattStep) nextDisplayWatt = prevDisplayWatt + if (displayDiff > 0) maxWattStep else -maxWattStep
             smoothedAmp = nextAmp
             smoothedWatt = nextWatt
+            smoothedDisplayWatt = nextDisplayWatt
         }
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
-        val watt = smoothedWatt ?: rawWatt
-        val absWatt = abs(watt)
-
-        var vbusVolt: Double? = null
-        val vbusPaths = arrayOf(
-            "/sys/class/power_supply/usb/voltage_now",
-            "/sys/class/power_supply/main/voltage_now",
-            "/sys/class/power_supply/dc/voltage_now",
-            "/sys/class/power_supply/usb/voltage_max",
-            "/sys/class/power_supply/pd/voltage_now",
-            "/sys/class/power_supply/pps/voltage_now"
-        )
-        for (p in vbusPaths) {
-            val vRaw = readSysfsNode(p, hasRoot, hasShizuku)?.toLongOrNull()
-            if (vRaw != null && vRaw > 0) {
-                vbusVolt = if (vRaw > 100000) vRaw / 1_000_000.0 else if (vRaw > 100) vRaw / 1000.0 else vRaw.toDouble()
-                if (p.contains("/usb/") || p.contains("/main/") || p.contains("/dc/") || p.contains("/pd/") || p.contains("/pps/")) break
-            }
-        }
-        val vbusText = if (vbusVolt != null && isPlugged) String.format("%.2f V", vbusVolt) else "N/A"
-        val vbusShort = if (vbusVolt != null && isPlugged) String.format("%.1fV", vbusVolt) else "N/A"
+        val batteryWatt = smoothedWatt ?: rawWatt
+        val absBatteryWatt = abs(batteryWatt)
+        // Big number is charger input when USB/VBUS current is readable;
+        // otherwise it falls back to the battery-derived value.
+        val watt = smoothedDisplayWatt ?: displayTargetWatt
+        val wattSource = if (rawUsbWatt != null) "USB" else "BATERAI"
 
         val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -313,7 +405,7 @@ object BatteryHelper {
             val isReportedNotCharging = rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING
             val isReportedCharging = rawStatus == BatteryManager.BATTERY_STATUS_CHARGING
             val isLowPowerCharge = isReportedCharging &&
-                (ampMagnitude <= 0.25 || absWatt <= 1.2 || rawSignedAmp <= 0.05)
+                (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2 || rawSignedAmp <= 0.05)
             if (isReportedDischarging) {
                 if (dischargingStartMs == 0L) dischargingStartMs = now
             } else {
@@ -344,7 +436,7 @@ object BatteryHelper {
                 highPowerStartMs = 0L
                 // Samsung "pause USB PD" may still be reported as USB plugged; allow inferred bypass here.
                 val likelyUsbPcBypass = pct < 95 && stableLowPowerState &&
-                    (ampMagnitude <= 0.25 || absWatt <= 1.2)
+                    (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2)
                 if (likelyUsbPcBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
                     if (now - lowPowerStartMs >= 1500L) bypassLocked = true
@@ -363,9 +455,9 @@ object BatteryHelper {
             } else {
                 val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
                     pct < 95 &&
-                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || isReportedNotCharging || rawSignedAmp <= 0.05) &&
+                    (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2 || isReportedNotCharging || rawSignedAmp <= 0.05) &&
                     stableLowPowerState
-                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45 && stableLowPowerState)
+                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absBatteryWatt <= 0.45 && stableLowPowerState)
 
                 if (canTriggerNonRootBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
@@ -378,14 +470,14 @@ object BatteryHelper {
                 }
 
                 if (bypassLocked) {
-                    if (!isLandscape && absWatt > 5.5) {
+                    if (!isLandscape && absBatteryWatt > 5.5) {
                         if (highPowerStartMs == 0L) highPowerStartMs = now
                         if (now - highPowerStartMs >= 2000L) {
                             bypassLocked = false
                             highPowerStartMs = 0L
                             lowPowerStartMs = 0L
                         }
-                    } else if (isLandscape && absWatt > 24.0) {
+                    } else if (isLandscape && absBatteryWatt > 24.0) {
                         if (highPowerStartMs == 0L) highPowerStartMs = now
                         if (now - highPowerStartMs >= 8000L) {
                             bypassLocked = false
@@ -414,7 +506,7 @@ object BatteryHelper {
             usbRealType?.contains("PPS", ignoreCase = true) == true -> "USB-PD PPS"
             usbRealType?.contains("PD", ignoreCase = true) == true -> "USB-PD"
             statusLabel == "BYPASS" -> "Samsung Pause USB PD (Bypass)"
-            (vbusVolt != null && vbusVolt > 6.5) || absWatt > 15.0 -> "USB-PD / Fast Charging"
+            (vbusVolt != null && vbusVolt > 6.5) || abs(watt) > 15.0 -> "USB-PD / Fast Charging"
             else -> "AC Charger (Standard 5V)"
         }
 
@@ -442,9 +534,12 @@ object BatteryHelper {
             hasShizuku = hasShizuku,
             statusLabel = statusLabel,
             watt = watt,
+            wattSource = wattSource,
             voltage = voltage,
             vbusText = vbusText,
             vbusShort = vbusShort,
+            vbusVolt = vbusVolt,
+            usbAmp = usbAmp,
             currentAmp = signedAmp,
             currentMa = signedMa,
             protocolText = protocolText,
