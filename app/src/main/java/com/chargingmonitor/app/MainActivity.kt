@@ -282,7 +282,7 @@ class MainActivity : Activity() {
                 }
             }
 
-            tvStatus.text = if (info.wattSource == "USB") "${info.statusLabel}  •  USB" else info.statusLabel
+            tvStatus.text = info.statusLabel
             tvWatt.text = String.format("%.2f W", info.watt)
             when (info.statusLabel) {
                 "CHARGING" -> tvWatt.setTextColor(Color.parseColor("#00E676"))
@@ -292,11 +292,7 @@ class MainActivity : Activity() {
 
             tvVoltage.text = String.format("%.2f V", info.voltage)
             tvVbus.text = info.vbusText
-            tvCurrent.text = if (info.usbAmp != null) {
-                String.format("%.2f A (USB)", info.usbAmp)
-            } else {
-                String.format("%.2f A (%d mA)", info.currentAmp, info.currentMa)
-            }
+            tvCurrent.text = String.format("%.2f A (%d mA)", info.currentAmp, info.currentMa)
             tvCurrent.setTextColor(Color.parseColor("#00E676"))
             tvProtocol.text = info.protocolText
             tvLevelTemp.text = "${info.level}%  •  ${String.format("%.1f", info.temp)} °C"
