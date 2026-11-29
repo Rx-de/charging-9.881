@@ -38,14 +38,23 @@ class MainActivity : Activity() {
     private val bgThread = android.os.HandlerThread("main-battery").apply { start() }
     private val bgHandler = android.os.Handler(bgThread.looper)
     @Volatile private var lastRenderMs = 0L
+    @Volatile private var refreshBusy = false
     private val fastUpdateRunnable = object : Runnable {
         override fun run() {
-            bgHandler.post {
-                try {
-                    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return@post
-                    val info = BatteryHelper.getBatteryInfo(this@MainActivity, sticky)
-                    uiHandler.post { renderInfo(info) }
-                } catch (_: Exception) {}
+            if (!refreshBusy) {
+                refreshBusy = true
+                bgHandler.post {
+                    try {
+                        val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        if (sticky != null) {
+                            val info = BatteryHelper.getBatteryInfo(this@MainActivity, sticky)
+                            uiHandler.post { renderInfo(info) }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        refreshBusy = false
+                    }
+                }
             }
             uiHandler.postDelayed(this, 1000L)
         }
