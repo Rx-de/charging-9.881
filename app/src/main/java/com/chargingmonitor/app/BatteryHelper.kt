@@ -46,6 +46,8 @@ object BatteryHelper {
     private var bypassLocked = false
     private var highPowerStartMs = 0L
     private var lowPowerStartMs = 0L
+    private var dischargingStartMs = 0L
+    private var lastPluggedStatusLabel: String = "DISCHARGING"
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -263,57 +265,71 @@ object BatteryHelper {
             bypassLocked = false
             highPowerStartMs = 0L
             lowPowerStartMs = 0L
+            dischargingStartMs = 0L
             statusLabel = "DISCHARGING"
-        } else if (isUsbPc) {
-            bypassLocked = false
-            highPowerStartMs = 0L
-            lowPowerStartMs = 0L
-            statusLabel = "CHARGING"
-        } else if (hwPassThrough) {
-            bypassLocked = true
-            statusLabel = "BYPASS"
         } else {
             val now = SystemClock.elapsedRealtime()
-            val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
-                pct < 95 &&
-                (ampMagnitude <= 0.25 || absWatt <= 1.2 || rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
-            val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45)
-
-            if (canTriggerNonRootBypass) {
-                if (lowPowerStartMs == 0L) lowPowerStartMs = now
-                if (now - lowPowerStartMs >= 1500L) {
-                    bypassLocked = true
-                    highPowerStartMs = 0L
-                }
+            val isReportedDischarging = rawStatus == BatteryManager.BATTERY_STATUS_DISCHARGING
+            if (isReportedDischarging) {
+                if (dischargingStartMs == 0L) dischargingStartMs = now
             } else {
-                lowPowerStartMs = 0L
+                dischargingStartMs = 0L
             }
+            // Debounce transient DISCHARGING reports while charger is still plugged (prevents flicker/fast status switch).
+            val stableDischarging = isReportedDischarging && (now - dischargingStartMs >= 2500L)
 
-            if (bypassLocked) {
-                if (!isLandscape && absWatt > 5.5) {
-                    if (highPowerStartMs == 0L) highPowerStartMs = now
-                    if (now - highPowerStartMs >= 2000L) {
-                        bypassLocked = false
+            if (isUsbPc) {
+                bypassLocked = false
+                highPowerStartMs = 0L
+                lowPowerStartMs = 0L
+                statusLabel = if (stableDischarging) "DISCHARGING" else "CHARGING"
+            } else if (hwPassThrough) {
+                bypassLocked = true
+                statusLabel = "BYPASS"
+            } else {
+                val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
+                    pct < 95 &&
+                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
+                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45)
+
+                if (canTriggerNonRootBypass) {
+                    if (lowPowerStartMs == 0L) lowPowerStartMs = now
+                    if (now - lowPowerStartMs >= 1500L) {
+                        bypassLocked = true
                         highPowerStartMs = 0L
-                        lowPowerStartMs = 0L
-                    }
-                } else if (isLandscape && absWatt > 24.0) {
-                    if (highPowerStartMs == 0L) highPowerStartMs = now
-                    if (now - highPowerStartMs >= 8000L) {
-                        bypassLocked = false
-                        highPowerStartMs = 0L
-                        lowPowerStartMs = 0L
                     }
                 } else {
-                    highPowerStartMs = 0L
+                    lowPowerStartMs = 0L
+                }
+
+                if (bypassLocked) {
+                    if (!isLandscape && absWatt > 5.5) {
+                        if (highPowerStartMs == 0L) highPowerStartMs = now
+                        if (now - highPowerStartMs >= 2000L) {
+                            bypassLocked = false
+                            highPowerStartMs = 0L
+                            lowPowerStartMs = 0L
+                        }
+                    } else if (isLandscape && absWatt > 24.0) {
+                        if (highPowerStartMs == 0L) highPowerStartMs = now
+                        if (now - highPowerStartMs >= 8000L) {
+                            bypassLocked = false
+                            highPowerStartMs = 0L
+                            lowPowerStartMs = 0L
+                        }
+                    } else {
+                        highPowerStartMs = 0L
+                    }
+                }
+
+                statusLabel = when {
+                    bypassLocked -> "BYPASS"
+                    rawStatus == BatteryManager.BATTERY_STATUS_FULL || pct >= 100 -> "FULL"
+                    stableDischarging -> "DISCHARGING"
+                    else -> "CHARGING"
                 }
             }
-
-            statusLabel = when {
-                bypassLocked -> "BYPASS"
-                rawStatus == BatteryManager.BATTERY_STATUS_FULL || pct >= 100 -> "FULL"
-                else -> "CHARGING"
-            }
+            lastPluggedStatusLabel = statusLabel
         }
 
         val protocolText = when {
