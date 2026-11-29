@@ -47,6 +47,7 @@ object BatteryHelper {
     private var highPowerStartMs = 0L
     private var lowPowerStartMs = 0L
     private var dischargingStartMs = 0L
+    private var notChargingStartMs = 0L
     private var lastPluggedStatusLabel: String = "DISCHARGING"
     private var smoothedAmp: Double? = null
     private var smoothedWatt: Double? = null
@@ -294,28 +295,37 @@ object BatteryHelper {
             highPowerStartMs = 0L
             lowPowerStartMs = 0L
             dischargingStartMs = 0L
+            notChargingStartMs = 0L
             statusLabel = "DISCHARGING"
         } else {
             val now = SystemClock.elapsedRealtime()
             val isReportedDischarging = rawStatus == BatteryManager.BATTERY_STATUS_DISCHARGING
+            val isReportedNotCharging = rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING
             if (isReportedDischarging) {
                 if (dischargingStartMs == 0L) dischargingStartMs = now
             } else {
                 dischargingStartMs = 0L
             }
-            // Debounce transient DISCHARGING reports while charger is still plugged (prevents flicker/fast status switch).
-            val dischargingDebounceMs = when {
+            if (isReportedNotCharging) {
+                if (notChargingStartMs == 0L) notChargingStartMs = now
+            } else {
+                notChargingStartMs = 0L
+            }
+            // Debounce transient status while charger is still plugged (prevents flicker/fast status switch).
+            val statusDebounceMs = when {
                 bypassLocked -> 3000L
                 lastPluggedStatusLabel == "CHARGING" -> 4500L
                 else -> 3000L
             }
-            val stableDischarging = isReportedDischarging && (now - dischargingStartMs >= dischargingDebounceMs)
-            val stableNotCharging = rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING && stableDischarging
+            val stableDischarging = isReportedDischarging && (now - dischargingStartMs >= statusDebounceMs)
+            val stableNotCharging = isReportedNotCharging && (now - notChargingStartMs >= statusDebounceMs)
+            val stableLowPowerState = stableDischarging || stableNotCharging
 
             if (isUsbPc) {
                 bypassLocked = false
                 highPowerStartMs = 0L
                 lowPowerStartMs = 0L
+                notChargingStartMs = 0L
                 statusLabel = if (stableDischarging) "DISCHARGING" else "CHARGING"
             } else if (hwPassThrough) {
                 bypassLocked = true
@@ -323,9 +333,9 @@ object BatteryHelper {
             } else {
                 val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
                     pct < 95 &&
-                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || stableNotCharging) &&
-                    stableDischarging
-                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45 && stableDischarging)
+                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || isReportedNotCharging) &&
+                    stableLowPowerState
+                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45 && stableLowPowerState)
 
                 if (canTriggerNonRootBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
