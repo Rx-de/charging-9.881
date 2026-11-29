@@ -50,6 +50,8 @@ object BatteryHelper {
     private var lastPluggedStatusLabel: String = "DISCHARGING"
     private var smoothedAmp: Double? = null
     private var smoothedWatt: Double? = null
+    private var lastPluggedState: Boolean? = null
+    private var plugChangeMs = 0L
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -227,9 +229,19 @@ object BatteryHelper {
         val rawSignedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
         val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
 
-        // Show raw readings directly for normal behavior.
-        smoothedAmp = rawSignedAmp
-        smoothedWatt = rawWatt
+        // Hold reading briefly on plug/unplug to avoid fast jumpy transition.
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastPluggedState != isPlugged) {
+            lastPluggedState = isPlugged
+            plugChangeMs = nowMs
+        }
+        val holdTransition = plugChangeMs != 0L && (nowMs - plugChangeMs) < 1500L
+        if (holdTransition && smoothedAmp != null && smoothedWatt != null) {
+            // keep previous displayed value for a short moment
+        } else {
+            smoothedAmp = rawSignedAmp
+            smoothedWatt = rawWatt
+        }
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
