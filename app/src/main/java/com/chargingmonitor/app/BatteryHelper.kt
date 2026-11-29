@@ -1,0 +1,436 @@
+﻿package com.chargingmonitor.app
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.BatteryManager
+import android.os.Build
+import android.os.SystemClock
+import rikka.shizuku.Shizuku
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import kotlin.math.abs
+
+object BatteryHelper {
+
+    enum class AccessMode(val label: String) {
+        ROOT("ROOT (KERNEL)"),
+        SHIZUKU("SHIZUKU"),
+        NONE("NON-ROOT (API)")
+    }
+
+    data class BatteryData(
+        val accessMode: AccessMode,
+        val hasRoot: Boolean,
+        val hasShizuku: Boolean,
+        val statusLabel: String,
+        val watt: Double,
+        val voltage: Double,
+        val vbusText: String,
+        val vbusShort: String,
+        val currentAmp: Double,
+        val currentMa: Int,
+        val protocolText: String,
+        val level: Int,
+        val temp: Double,
+        val sourceText: String,
+        val healthText: String,
+        val cyclesText: String,
+        val batteryHealthPercentText: String,
+        val deviceName: String
+    )
+
+    private var cachedRoot: Boolean? = null
+    private var bypassLocked = false
+    private var highPowerStartMs = 0L
+    private var lowPowerStartMs = 0L
+
+    private var cachedBhText: String = "N/A"
+    private var cachedCyclesText: String = "N/A"
+    private var lastDumpsysCheckMs = 0L
+
+    fun deviceName(): String {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        return when {
+            manufacturer.isEmpty() -> model.ifEmpty { "Unknown Device" }
+            model.isEmpty() -> manufacturer
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "${manufacturer.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }} $model"
+        }.trim()
+    }
+
+    fun isRootAvailable(): Boolean {
+        cachedRoot?.let { return it }
+        val result = try {
+            val paths = arrayOf(
+                "/system/bin/su",
+                "/system/xbin/su",
+                "/sbin/su",
+                "/su/bin/su",
+                "/data/adb/ksu/bin/su",
+                "/data/adb/ap/bin/su"
+            )
+            paths.any { File(it).exists() } || runRootCommand("id")?.contains("uid=0") == true
+        } catch (_: Exception) {
+            false
+        }
+        cachedRoot = result
+        return result
+    }
+
+    fun isShizukuAvailable(): Boolean {
+        return try {
+            Shizuku.pingBinder() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun accessMode(): AccessMode {
+        return when {
+            isRootAvailable() -> AccessMode.ROOT
+            isShizukuAvailable() -> AccessMode.SHIZUKU
+            else -> AccessMode.NONE
+        }
+    }
+
+    private fun runRootCommand(cmd: String): String? {
+        return try {
+            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+            val reader = BufferedReader(InputStreamReader(process.inputStream))
+            val out = reader.readText().trim()
+            process.waitFor()
+            out.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun runShizukuCommand(cmd: String): String? {
+        return try {
+            if (!isShizukuAvailable()) return null
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            method.isAccessible = true
+            val process = method.invoke(null, arrayOf("sh", "-c", cmd), null, null) ?: return null
+            val inputStream = process.javaClass.getMethod("getInputStream").invoke(process) as java.io.InputStream
+            val reader = BufferedReader(InputStreamReader(inputStream))
+            val out = reader.readText().trim()
+            try { process.javaClass.getMethod("waitFor").invoke(process) } catch (_: Exception) {}
+            try { process.javaClass.getMethod("destroy").invoke(process) } catch (_: Exception) {}
+            out.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun runPrivilegedCommand(cmd: String, hasRoot: Boolean, hasShizuku: Boolean): String? {
+        if (hasRoot) runRootCommand(cmd)?.let { return it }
+        if (hasShizuku) runShizukuCommand(cmd)?.let { return it }
+        return null
+    }
+
+    private fun readSysfsNode(path: String, hasRoot: Boolean, hasShizuku: Boolean): String? {
+        try {
+            val f = File(path)
+            if (f.exists() && f.canRead()) {
+                val content = f.readText().trim()
+                if (content.isNotEmpty()) return content
+            }
+        } catch (_: Exception) {
+        }
+        return runPrivilegedCommand("cat $path 2>/dev/null", hasRoot, hasShizuku)
+    }
+
+    fun getBatteryInfo(context: Context, intent: Intent): BatteryData {
+        val hasRoot = isRootAvailable()
+        val hasShizuku = isShizukuAvailable()
+        val mode = when {
+            hasRoot -> AccessMode.ROOT
+            hasShizuku -> AccessMode.SHIZUKU
+            else -> AccessMode.NONE
+        }
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+
+        val rawVoltage = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+        val voltage = if (rawVoltage > 100) rawVoltage / 1000.0 else rawVoltage.toDouble()
+
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val pct = (level * 100) / scale
+
+        val tempRaw = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        val temp = tempRaw / 10.0
+
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val rawStatus = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+        val health = intent.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_UNKNOWN)
+
+        val isUsbPc = plugged == BatteryManager.BATTERY_PLUGGED_USB
+        val isAc = plugged == BatteryManager.BATTERY_PLUGGED_AC
+        val isWireless = plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
+        val isPlugged = plugged != 0
+
+        var rawCurrent = 0L
+        try {
+            if (bm != null) {
+                rawCurrent = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                if (rawCurrent == Long.MIN_VALUE) rawCurrent = 0L
+            }
+        } catch (_: Exception) {
+        }
+
+        if (rawCurrent == 0L) {
+            val sysCurrent = readSysfsNode("/sys/class/power_supply/battery/current_now", hasRoot, hasShizuku)?.toLongOrNull()
+            if (sysCurrent != null) rawCurrent = sysCurrent
+        }
+
+        val absRaw = abs(rawCurrent)
+        var ampMagnitude = when {
+            absRaw >= 10000L -> absRaw / 1_000_000.0
+            absRaw > 0L -> absRaw / 1000.0
+            else -> 0.0
+        }
+
+        if (isUsbPc && ampMagnitude > 3.0) {
+            ampMagnitude = (ampMagnitude / 10.0).coerceAtMost(2.5)
+        } else if (ampMagnitude > 30.0) {
+            ampMagnitude = ampMagnitude / 10.0
+        }
+
+        val isDischargingState = !isPlugged || rawStatus == BatteryManager.BATTERY_STATUS_DISCHARGING
+        val signedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
+        val signedMa = (signedAmp * 1000.0).toInt()
+        val watt = if (voltage > 0) signedAmp * voltage else 0.0
+        val absWatt = abs(watt)
+
+        var vbusVolt: Double? = null
+        val vbusPaths = arrayOf(
+            "/sys/class/power_supply/usb/voltage_now",
+            "/sys/class/power_supply/main/voltage_now",
+            "/sys/class/power_supply/dc/voltage_now",
+            "/sys/class/power_supply/usb/voltage_max",
+            "/sys/class/power_supply/battery/voltage_now"
+        )
+        for (p in vbusPaths) {
+            val vRaw = readSysfsNode(p, hasRoot, hasShizuku)?.toLongOrNull()
+            if (vRaw != null && vRaw > 0) {
+                vbusVolt = if (vRaw > 100000) vRaw / 1_000_000.0 else if (vRaw > 100) vRaw / 1000.0 else vRaw.toDouble()
+                if (p.contains("/usb/") || p.contains("/main/") || p.contains("/dc/")) break
+            }
+        }
+        val vbusText = if (vbusVolt != null && isPlugged) String.format("%.2f V", vbusVolt) else "N/A"
+        val vbusShort = if (vbusVolt != null && isPlugged) String.format("%.1fV", vbusVolt) else "N/A"
+
+        val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+        val hwPassThrough = if (hasRoot || hasShizuku) {
+            val pt1 = readSysfsNode("/sys/class/power_supply/battery/pass_through", hasRoot, hasShizuku)
+            val pt2 = readSysfsNode("/sys/class/power_supply/sec-direct-charger/pass_through", hasRoot, hasShizuku)
+            pt1 == "1" || pt2 == "1"
+        } else {
+            false
+        }
+
+        val usbRealType = readSysfsNode("/sys/class/power_supply/usb/real_type", hasRoot, hasShizuku)
+            ?: readSysfsNode("/sys/class/power_supply/usb/type", hasRoot, hasShizuku)
+            ?: readSysfsNode("/sys/class/power_supply/battery/charge_type", hasRoot, hasShizuku)
+
+        val statusLabel: String
+        if (!isPlugged) {
+            bypassLocked = false
+            highPowerStartMs = 0L
+            lowPowerStartMs = 0L
+            statusLabel = "DISCHARGING"
+        } else if (isUsbPc) {
+            bypassLocked = false
+            highPowerStartMs = 0L
+            lowPowerStartMs = 0L
+            statusLabel = "CHARGING"
+        } else if (hwPassThrough) {
+            bypassLocked = true
+            statusLabel = "BYPASS"
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
+                pct < 95 &&
+                (ampMagnitude <= 0.25 || absWatt <= 1.2 || rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
+            val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45)
+
+            if (canTriggerNonRootBypass) {
+                if (lowPowerStartMs == 0L) lowPowerStartMs = now
+                if (now - lowPowerStartMs >= 1500L) {
+                    bypassLocked = true
+                    highPowerStartMs = 0L
+                }
+            } else {
+                lowPowerStartMs = 0L
+            }
+
+            if (bypassLocked) {
+                if (!isLandscape && absWatt > 5.5) {
+                    if (highPowerStartMs == 0L) highPowerStartMs = now
+                    if (now - highPowerStartMs >= 2000L) {
+                        bypassLocked = false
+                        highPowerStartMs = 0L
+                        lowPowerStartMs = 0L
+                    }
+                } else if (isLandscape && absWatt > 24.0) {
+                    if (highPowerStartMs == 0L) highPowerStartMs = now
+                    if (now - highPowerStartMs >= 8000L) {
+                        bypassLocked = false
+                        highPowerStartMs = 0L
+                        lowPowerStartMs = 0L
+                    }
+                } else {
+                    highPowerStartMs = 0L
+                }
+            }
+
+            statusLabel = when {
+                bypassLocked -> "BYPASS"
+                rawStatus == BatteryManager.BATTERY_STATUS_FULL || pct >= 100 -> "FULL"
+                else -> "CHARGING"
+            }
+        }
+
+        val protocolText = when {
+            !isPlugged -> "Tidak Terhubung"
+            isUsbPc -> "USB PC (Standard 5V)"
+            isWireless -> "Wireless Charging"
+            usbRealType?.contains("PPS", ignoreCase = true) == true -> "USB-PD PPS"
+            usbRealType?.contains("PD", ignoreCase = true) == true -> "USB-PD"
+            statusLabel == "BYPASS" -> "Samsung Pause USB PD (Bypass)"
+            (vbusVolt != null && vbusVolt > 6.5) || absWatt > 15.0 -> "USB-PD / Fast Charging"
+            else -> "AC Charger (Standard 5V)"
+        }
+
+        val sourceText = when {
+            isAc -> "AC Charger"
+            isUsbPc -> "USB PC"
+            isWireless -> "Wireless"
+            else -> "Baterai"
+        }
+
+        val healthText = when (health) {
+            BatteryManager.BATTERY_HEALTH_GOOD -> "Baik (Good)"
+            BatteryManager.BATTERY_HEALTH_OVERHEAT -> "Panas (Overheat)"
+            BatteryManager.BATTERY_HEALTH_DEAD -> "Rusak (Dead)"
+            BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE -> "Over Voltage"
+            BatteryManager.BATTERY_HEALTH_COLD -> "Dingin (Cold)"
+            else -> "Baik (Good)"
+        }
+
+        updateCyclesAndHealth(intent, bm, hasRoot, hasShizuku)
+
+        return BatteryData(
+            accessMode = mode,
+            hasRoot = hasRoot,
+            hasShizuku = hasShizuku,
+            statusLabel = statusLabel,
+            watt = watt,
+            voltage = voltage,
+            vbusText = vbusText,
+            vbusShort = vbusShort,
+            currentAmp = signedAmp,
+            currentMa = signedMa,
+            protocolText = protocolText,
+            level = pct,
+            temp = temp,
+            sourceText = sourceText,
+            healthText = healthText,
+            cyclesText = cachedCyclesText,
+            batteryHealthPercentText = cachedBhText,
+            deviceName = deviceName()
+        )
+    }
+
+    private fun updateCyclesAndHealth(intent: Intent, bm: BatteryManager?, hasRoot: Boolean, hasShizuku: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastDumpsysCheckMs != 0L && now - lastDumpsysCheckMs < 15000L && cachedCyclesText != "N/A") {
+            return
+        }
+        lastDumpsysCheckMs = now
+
+        var cycles: Int? = null
+        var bhPercent: Int? = null
+
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val cExtra = intent.getIntExtra("android.os.extra.CYCLE_COUNT", -1)
+                if (cExtra > 0) cycles = cExtra
+                if (bm != null) {
+                    val soh = bm.getIntProperty(10)
+                    if (soh in 1..100) bhPercent = soh
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        if (cycles == null) {
+            val cStr = readSysfsNode("/sys/class/power_supply/battery/cycle_count", hasRoot, hasShizuku)
+                ?: readSysfsNode("/sys/class/power_supply/bms/cycle_count", hasRoot, hasShizuku)
+                ?: readSysfsNode("/sys/class/power_supply/battery/battery_cycle", hasRoot, hasShizuku)
+            val cVal = cStr?.toIntOrNull()
+            if (cVal != null && cVal > 0) cycles = cVal
+        }
+
+        if (bhPercent == null) {
+            val sohStr = readSysfsNode("/sys/class/power_supply/battery/soh", hasRoot, hasShizuku)
+                ?: readSysfsNode("/sys/class/power_supply/bms/soh", hasRoot, hasShizuku)
+                ?: readSysfsNode("/sys/class/power_supply/battery/batt_soh", hasRoot, hasShizuku)
+            val sohVal = sohStr?.toIntOrNull()
+            if (sohVal != null && sohVal in 1..100) {
+                bhPercent = sohVal
+            } else {
+                val full = readSysfsNode("/sys/class/power_supply/battery/charge_full", hasRoot, hasShizuku)?.toLongOrNull()
+                val design = readSysfsNode("/sys/class/power_supply/battery/charge_full_design", hasRoot, hasShizuku)?.toLongOrNull()
+                if (full != null && design != null && design > 0 && full > 0) {
+                    val calc = ((full * 100L) / design).toInt()
+                    if (calc in 1..105) bhPercent = calc.coerceAtMost(100)
+                }
+            }
+        }
+
+        if ((hasRoot || hasShizuku) && (cycles == null || bhPercent == null)) {
+            val dump = runPrivilegedCommand("dumpsys battery", hasRoot, hasShizuku)
+            if (dump != null) {
+                for (line in dump.lines()) {
+                    val trimmed = line.trim()
+                    if (bhPercent == null && (trimmed.startsWith("mSavedBatteryAsoc:") || trimmed.startsWith("battery_asoc:"))) {
+                        val v = trimmed.substringAfter(":").trim().toIntOrNull()
+                        if (v != null && v in 1..100) bhPercent = v
+                    }
+                    if (cycles == null && (trimmed.startsWith("mSavedBatteryUsage:") || trimmed.startsWith("battery_cycle:") || trimmed.startsWith("cycle_count:"))) {
+                        val v = trimmed.substringAfter(":").trim().toIntOrNull()
+                        if (v != null && v > 0) cycles = v
+                    }
+                    if (bhPercent == null && trimmed.lowercase().startsWith("battery health:")) {
+                        val v = trimmed.substringAfter(":").trim().filter { it.isDigit() }.toIntOrNull()
+                        if (v != null && v in 1..100) bhPercent = v
+                    }
+                }
+            }
+        }
+
+        if (cycles != null && cycles > 0) {
+            cachedCyclesText = "$cycles Kali"
+        }
+        if (bhPercent != null && bhPercent in 1..100) {
+            cachedBhText = "$bhPercent%"
+        }
+    }
+}
+
+
+
+
+
