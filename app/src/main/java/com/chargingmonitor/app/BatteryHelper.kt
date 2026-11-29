@@ -410,7 +410,8 @@ object BatteryHelper {
 
     private fun updateCyclesAndHealth(intent: Intent, bm: BatteryManager?, hasRoot: Boolean, hasShizuku: Boolean) {
         val now = SystemClock.elapsedRealtime()
-        if (lastDumpsysCheckMs != 0L && now - lastDumpsysCheckMs < 15000L && cachedCyclesText != "N/A") {
+        // Throttle expensive sysfs/dumpsys reads; prevents irregular UI lag when values are unavailable.
+        if (lastDumpsysCheckMs != 0L && now - lastDumpsysCheckMs < 30000L) {
             return
         }
         lastDumpsysCheckMs = now
