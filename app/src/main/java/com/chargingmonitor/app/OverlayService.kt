@@ -97,6 +97,7 @@ class OverlayService : Service() {
         applyOrientationSizing(resources.configuration.orientation)
         setupTouchAndLock()
 
+        overlayView.visibility = View.INVISIBLE
         try {
             windowManager.addView(overlayView, params)
         } catch (e: Exception) {
@@ -265,6 +266,7 @@ class OverlayService : Service() {
             }
             tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
             tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
+            if (overlayView.visibility != View.VISIBLE) overlayView.visibility = View.VISIBLE
         } catch (_: Exception) {
         }
     }
@@ -272,6 +274,8 @@ class OverlayService : Service() {
     private fun registerBatteryReceiverSafe() {
         if (isReceiverRegistered) return
         try {
+            // Render immediately from sticky intent to avoid default "CHARGING" flash on first show.
+            refreshOverlayNow()
             val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
             val sticky = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(batteryReceiver, filter, Context.RECEIVER_EXPORTED)
