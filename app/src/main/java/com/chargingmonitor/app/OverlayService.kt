@@ -275,11 +275,7 @@ class OverlayService : Service() {
                 "DISCHARGING" -> tvWatt.setTextColor(Color.parseColor("#FFD54F"))
                 else -> tvWatt.setTextColor(Color.parseColor("#4FC3F7"))
             }
-            tvDetails.text = if (info.usbAmp != null && info.vbusVolt != null) {
-                String.format("USB %.2fV | %.2fA | PPS: %s", info.vbusVolt, info.usbAmp, info.vbusShort)
-            } else {
-                String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
-            }
+            tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
             tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
             if (overlayView.visibility != View.VISIBLE) overlayView.visibility = View.VISIBLE
         } catch (_: Exception) {
