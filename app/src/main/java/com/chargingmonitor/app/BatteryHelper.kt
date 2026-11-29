@@ -27,7 +27,7 @@ object BatteryHelper {
         val hasShizuku: Boolean,
         val statusLabel: String,
         val watt: Double,
-        val wattSource: String,
+        val usbWatt: Double?,
         val voltage: Double,
         val vbusText: String,
         val vbusShort: String,
@@ -58,7 +58,7 @@ object BatteryHelper {
     private var lastPluggedState: Boolean? = null
     private var plugChangeMs = 0L
     private var lastSmoothStepMs = 0L
-    private var smoothedDisplayWatt: Double? = null
+    private var smoothedUsbWatt: Double? = null
 
     private data class UsbReading(
         val vbusVolt: Double?,
@@ -339,42 +339,58 @@ object BatteryHelper {
         } else {
             null
         }
-        val vbusText = if (vbusVolt != null && isPlugged) String.format("%.2f V", vbusVolt) else "N/A"
-        val vbusShort = if (vbusVolt != null && isPlugged) String.format("%.1fV", vbusVolt) else "N/A"
-
         val settling = plugChangeMs != 0L && (nowMs - plugChangeMs) < 12000L
         val canAdvanceRamp = lastSmoothStepMs == 0L || (nowMs - lastSmoothStepMs) >= 900L
-        val displayTargetWatt = rawUsbWatt ?: rawWatt
         if (canAdvanceRamp) {
             lastSmoothStepMs = nowMs
             val prevAmp = smoothedAmp ?: rawSignedAmp
             val prevWatt = smoothedWatt ?: rawWatt
-            val prevDisplayWatt = smoothedDisplayWatt ?: displayTargetWatt
             val alpha = if (settling) 0.08 else 0.12
             var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
             var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
-            var nextDisplayWatt = prevDisplayWatt + alpha * (displayTargetWatt - prevDisplayWatt)
             val maxAmpStep = if (settling) 0.15 else 0.25
             val maxWattStep = if (settling) 0.6 else 1.0
             val ampDiff = nextAmp - prevAmp
             val wattDiff = nextWatt - prevWatt
-            val displayDiff = nextDisplayWatt - prevDisplayWatt
             if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
             if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
-            if (abs(displayDiff) > maxWattStep) nextDisplayWatt = prevDisplayWatt + if (displayDiff > 0) maxWattStep else -maxWattStep
             smoothedAmp = nextAmp
             smoothedWatt = nextWatt
-            smoothedDisplayWatt = nextDisplayWatt
+
+            if (rawUsbWatt != null) {
+                val prevUsbWatt = smoothedUsbWatt ?: rawUsbWatt
+                var nextUsbWatt = prevUsbWatt + alpha * (rawUsbWatt - prevUsbWatt)
+                val usbDiff = nextUsbWatt - prevUsbWatt
+                if (abs(usbDiff) > maxWattStep) {
+                    nextUsbWatt = prevUsbWatt + if (usbDiff > 0) maxWattStep else -maxWattStep
+                }
+                smoothedUsbWatt = nextUsbWatt
+            } else {
+                smoothedUsbWatt = null
+            }
         }
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
         val batteryWatt = smoothedWatt ?: rawWatt
         val absBatteryWatt = abs(batteryWatt)
-        // Big number is charger input when USB/VBUS current is readable;
-        // otherwise it falls back to the battery-derived value.
-        val watt = smoothedDisplayWatt ?: displayTargetWatt
-        val wattSource = if (rawUsbWatt != null) "USB" else "BATERAI"
+        // Main watt stays battery-derived. USB/VBUS watt goes to the PPS/charger column.
+        val watt = batteryWatt
+        val usbWatt = if (isPlugged && rawUsbWatt != null) (smoothedUsbWatt ?: rawUsbWatt) else null
+        val vbusText = if (usbWatt != null) {
+            String.format("%.2f W", usbWatt)
+        } else if (vbusVolt != null && isPlugged) {
+            String.format("%.2f V", vbusVolt)
+        } else {
+            "N/A"
+        }
+        val vbusShort = if (usbWatt != null) {
+            String.format("%.1fW", usbWatt)
+        } else if (vbusVolt != null && isPlugged) {
+            String.format("%.1fV", vbusVolt)
+        } else {
+            "N/A"
+        }
 
         val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -534,7 +550,7 @@ object BatteryHelper {
             hasShizuku = hasShizuku,
             statusLabel = statusLabel,
             watt = watt,
-            wattSource = wattSource,
+            usbWatt = usbWatt,
             voltage = voltage,
             vbusText = vbusText,
             vbusShort = vbusShort,
