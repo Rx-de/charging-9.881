@@ -48,6 +48,10 @@ object BatteryHelper {
     private var lowPowerStartMs = 0L
     private var dischargingStartMs = 0L
     private var lastPluggedStatusLabel: String = "DISCHARGING"
+    private var smoothedAmp: Double? = null
+    private var smoothedWatt: Double? = null
+    private var lastSmoothedPlugged: Boolean? = null
+    private var lastSmoothedDischarging: Boolean? = null
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -222,9 +226,29 @@ object BatteryHelper {
         }
 
         val isDischargingState = !isPlugged || rawStatus == BatteryManager.BATTERY_STATUS_DISCHARGING
-        val signedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
+        val rawSignedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
+        val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
+
+        // Smooth with balanced alpha: stable on plug-in, responsive on real changes.
+        val stateFlipped = lastSmoothedPlugged != isPlugged || lastSmoothedDischarging != isDischargingState
+        val rawAbsWatt = abs(rawWatt)
+        val deltaAmp = abs(rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
+        val deltaWatt = abs(rawWatt - (smoothedWatt ?: rawWatt))
+        val alpha = when {
+            stateFlipped -> 0.40
+            !isPlugged -> 0.55
+            deltaAmp > 1.2 || deltaWatt > 5.0 -> 0.55
+            rawAbsWatt > 15.0 -> 0.45
+            else -> 0.35
+        }
+        smoothedAmp = (smoothedAmp ?: rawSignedAmp) + alpha * (rawSignedAmp - (smoothedAmp ?: rawSignedAmp))
+        smoothedWatt = (smoothedWatt ?: rawWatt) + alpha * (rawWatt - (smoothedWatt ?: rawWatt))
+        lastSmoothedPlugged = isPlugged
+        lastSmoothedDischarging = isDischargingState
+
+        val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
-        val watt = if (voltage > 0) signedAmp * voltage else 0.0
+        val watt = smoothedWatt ?: rawWatt
         val absWatt = abs(watt)
 
         var vbusVolt: Double? = null
@@ -276,7 +300,13 @@ object BatteryHelper {
                 dischargingStartMs = 0L
             }
             // Debounce transient DISCHARGING reports while charger is still plugged (prevents flicker/fast status switch).
-            val stableDischarging = isReportedDischarging && (now - dischargingStartMs >= 2500L)
+            val dischargingDebounceMs = when {
+                bypassLocked -> 3000L
+                lastPluggedStatusLabel == "CHARGING" -> 4500L
+                else -> 3000L
+            }
+            val stableDischarging = isReportedDischarging && (now - dischargingStartMs >= dischargingDebounceMs)
+            val stableNotCharging = rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING && stableDischarging
 
             if (isUsbPc) {
                 bypassLocked = false
@@ -289,8 +319,9 @@ object BatteryHelper {
             } else {
                 val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
                     pct < 95 &&
-                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING)
-                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45)
+                    (ampMagnitude <= 0.25 || absWatt <= 1.2 || stableNotCharging) &&
+                    stableDischarging
+                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absWatt <= 0.45 && stableDischarging)
 
                 if (canTriggerNonRootBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
