@@ -50,9 +50,6 @@ object BatteryHelper {
     private var lastPluggedStatusLabel: String = "DISCHARGING"
     private var smoothedAmp: Double? = null
     private var smoothedWatt: Double? = null
-    private var lastSmoothedPlugged: Boolean? = null
-    private var lastSmoothedDischarging: Boolean? = null
-    private var lastStateFlipMs = 0L
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -230,40 +227,9 @@ object BatteryHelper {
         val rawSignedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
         val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
 
-        // Smooth with stable transition on plug/cable state changes.
-        val stateFlipped = lastSmoothedPlugged != isPlugged || lastSmoothedDischarging != isDischargingState
-        val nowMs = SystemClock.elapsedRealtime()
-        if (stateFlipped) lastStateFlipMs = nowMs
-        val settling = lastStateFlipMs != 0L && (nowMs - lastStateFlipMs) < 12000L
-
-        val prevAmp = smoothedAmp ?: rawSignedAmp
-        val prevWatt = smoothedWatt ?: rawWatt
-        val rawAbsWatt = abs(rawWatt)
-        val deltaAmp = abs(rawSignedAmp - prevAmp)
-        val deltaWatt = abs(rawWatt - prevWatt)
-        val alpha = when {
-            stateFlipped -> 0.0
-            settling -> 0.10
-            !isPlugged -> 0.20
-            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.25
-            rawAbsWatt > 15.0 -> 0.20
-            else -> 0.15
-        }
-        var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
-        var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
-
-        // Cap per-tick change to keep readings stable/constant-looking.
-        val maxWattStep = if (settling) 0.8 else 1.5
-        val maxAmpStep = if (settling) 0.2 else 0.4
-        val wattDiff = nextWatt - prevWatt
-        val ampDiff = nextAmp - prevAmp
-        if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
-        if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
-
-        smoothedAmp = nextAmp
-        smoothedWatt = nextWatt
-        lastSmoothedPlugged = isPlugged
-        lastSmoothedDischarging = isDischargingState
+        // Use raw readings for normal, responsive display (no artificial settling delay).
+        smoothedAmp = rawSignedAmp
+        smoothedWatt = rawWatt
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
