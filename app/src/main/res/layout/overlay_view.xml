@@ -21,7 +21,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:singleLine="true"
-            android:text="● CHARGING"
+            android:text="--"
             android:textColor="#E0E6ED"
             android:textSize="10.5sp"
             android:textStyle="bold" />
@@ -44,7 +44,7 @@
         android:layout_marginTop="1dp"
         android:fontFeatureSettings="tnum"
         android:singleLine="true"
-        android:text="0.00 W"
+        android:text="-- W"
         android:textColor="#00E676"
         android:textSize="17.5sp"
         android:textStyle="bold" />
