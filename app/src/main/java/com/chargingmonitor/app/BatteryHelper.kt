@@ -242,20 +242,20 @@ object BatteryHelper {
         val deltaAmp = abs(rawSignedAmp - prevAmp)
         val deltaWatt = abs(rawWatt - prevWatt)
         val alpha = when {
-            stateFlipped -> 0.12
-            settling -> 0.18
-            !isPlugged -> 0.35
-            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.40
-            rawAbsWatt > 15.0 -> 0.30
-            else -> 0.22
+            stateFlipped -> 0.0
+            settling -> 0.12
+            !isPlugged -> 0.30
+            deltaAmp > 1.5 || deltaWatt > 6.0 -> 0.35
+            rawAbsWatt > 15.0 -> 0.28
+            else -> 0.20
         }
         var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
         var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
 
-        // Cap per-tick change during settling to prevent visible spikes on plug/unplug.
-        if (settling || stateFlipped) {
-            val maxWattStep = 2.5
-            val maxAmpStep = 0.6
+        // During settling, cap per-tick change to avoid first plug/unplug spike.
+        if (settling) {
+            val maxWattStep = 1.2
+            val maxAmpStep = 0.3
             val wattDiff = nextWatt - prevWatt
             val ampDiff = nextAmp - prevAmp
             if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
