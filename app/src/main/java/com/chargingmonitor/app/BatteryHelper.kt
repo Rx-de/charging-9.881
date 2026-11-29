@@ -54,6 +54,7 @@ object BatteryHelper {
     private var smoothedWatt: Double? = null
     private var lastPluggedState: Boolean? = null
     private var plugChangeMs = 0L
+    private var lastSmoothStepMs = 0L
 
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
@@ -171,6 +172,7 @@ object BatteryHelper {
         return runPrivilegedCommand("cat $path 2>/dev/null", hasRoot, hasShizuku)
     }
 
+    @Synchronized
     fun getBatteryInfo(context: Context, intent: Intent): BatteryData {
         val hasRoot = isRootAvailable()
         val hasShizuku = isShizukuAvailable()
@@ -232,25 +234,31 @@ object BatteryHelper {
         val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
 
         // Stable slow ramp; plug/unplug uses an extra-gentle slope.
+        // Battery broadcasts can fire many times while the screen is off, so only
+        // advance the ramp once per ~1s. Otherwise those bursts make the number rush.
         val nowMs = SystemClock.elapsedRealtime()
         if (lastPluggedState != isPlugged) {
             lastPluggedState = isPlugged
             plugChangeMs = nowMs
         }
         val settling = plugChangeMs != 0L && (nowMs - plugChangeMs) < 12000L
-        val prevAmp = smoothedAmp ?: rawSignedAmp
-        val prevWatt = smoothedWatt ?: rawWatt
-        val alpha = if (settling) 0.08 else 0.12
-        var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
-        var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
-        val maxAmpStep = if (settling) 0.15 else 0.25
-        val maxWattStep = if (settling) 0.6 else 1.0
-        val ampDiff = nextAmp - prevAmp
-        val wattDiff = nextWatt - prevWatt
-        if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
-        if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
-        smoothedAmp = nextAmp
-        smoothedWatt = nextWatt
+        val canAdvanceRamp = lastSmoothStepMs == 0L || (nowMs - lastSmoothStepMs) >= 900L
+        if (canAdvanceRamp) {
+            lastSmoothStepMs = nowMs
+            val prevAmp = smoothedAmp ?: rawSignedAmp
+            val prevWatt = smoothedWatt ?: rawWatt
+            val alpha = if (settling) 0.08 else 0.12
+            var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
+            var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
+            val maxAmpStep = if (settling) 0.15 else 0.25
+            val maxWattStep = if (settling) 0.6 else 1.0
+            val ampDiff = nextAmp - prevAmp
+            val wattDiff = nextWatt - prevWatt
+            if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
+            if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
+            smoothedAmp = nextAmp
+            smoothedWatt = nextWatt
+        }
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
