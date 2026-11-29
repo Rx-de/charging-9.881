@@ -230,7 +230,6 @@ object BatteryHelper {
         // Show raw readings directly for normal behavior.
         smoothedAmp = rawSignedAmp
         smoothedWatt = rawWatt
-        lastSmoothPlugged = isPlugged
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
