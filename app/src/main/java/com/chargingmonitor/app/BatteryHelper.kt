@@ -413,8 +413,16 @@ object BatteryHelper {
             }
         }
 
-        if ((hasRoot || hasShizuku) && (cycles == null || bhPercent == null)) {
+        if (cycles == null || bhPercent == null) {
             val dump = runPrivilegedCommand("dumpsys battery", hasRoot, hasShizuku)
+                ?: runRootCommand("dumpsys battery")
+                ?: runShizukuCommandRaw("dumpsys battery")
+                ?: try {
+                    val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "dumpsys battery"))
+                    val out = BufferedReader(InputStreamReader(p.inputStream)).readText().trim()
+                    try { p.waitFor() } catch (_: Exception) {}
+                    out.ifEmpty { null }
+                } catch (_: Exception) { null }
             if (dump != null) {
                 for (line in dump.lines()) {
                     val trimmed = line.trim()
