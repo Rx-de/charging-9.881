@@ -209,13 +209,24 @@ class OverlayService : Service() {
     private val updateThread = android.os.HandlerThread("overlay-update").apply { start() }
     private val bgHandler = android.os.Handler(updateThread.looper)
     @Volatile private var latestInfo: BatteryHelper.BatteryData? = null
+    @Volatile private var refreshBusy = false
     private val fastUpdateRunnable = object : Runnable {
         override fun run() {
             if (!isRunning) return
-            bgHandler.post {
-                val info = readBatteryInfoNow() ?: return@post
-                latestInfo = info
-                updateHandler.post { renderOverlay(info) }
+            if (!refreshBusy) {
+                refreshBusy = true
+                bgHandler.post {
+                    try {
+                        val info = readBatteryInfoNow()
+                        if (info != null) {
+                            latestInfo = info
+                            updateHandler.post { renderOverlay(info) }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        refreshBusy = false
+                    }
+                }
             }
             updateHandler.postDelayed(this, 1000L)
         }
