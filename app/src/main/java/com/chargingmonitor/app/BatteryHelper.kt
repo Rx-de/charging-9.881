@@ -229,19 +229,26 @@ object BatteryHelper {
         val rawSignedAmp = if (isDischargingState) -ampMagnitude else ampMagnitude
         val rawWatt = if (voltage > 0) rawSignedAmp * voltage else 0.0
 
-        // Hold reading briefly on plug/unplug to avoid fast jumpy transition.
+        // Stable slow ramp; plug/unplug uses an extra-gentle slope.
         val nowMs = SystemClock.elapsedRealtime()
         if (lastPluggedState != isPlugged) {
             lastPluggedState = isPlugged
             plugChangeMs = nowMs
         }
-        val holdTransition = plugChangeMs != 0L && (nowMs - plugChangeMs) < 1500L
-        if (holdTransition && smoothedAmp != null && smoothedWatt != null) {
-            // keep previous displayed value for a short moment
-        } else {
-            smoothedAmp = rawSignedAmp
-            smoothedWatt = rawWatt
-        }
+        val settling = plugChangeMs != 0L && (nowMs - plugChangeMs) < 12000L
+        val prevAmp = smoothedAmp ?: rawSignedAmp
+        val prevWatt = smoothedWatt ?: rawWatt
+        val alpha = if (settling) 0.08 else 0.12
+        var nextAmp = prevAmp + alpha * (rawSignedAmp - prevAmp)
+        var nextWatt = prevWatt + alpha * (rawWatt - prevWatt)
+        val maxAmpStep = if (settling) 0.15 else 0.25
+        val maxWattStep = if (settling) 0.6 else 1.0
+        val ampDiff = nextAmp - prevAmp
+        val wattDiff = nextWatt - prevWatt
+        if (abs(ampDiff) > maxAmpStep) nextAmp = prevAmp + if (ampDiff > 0) maxAmpStep else -maxAmpStep
+        if (abs(wattDiff) > maxWattStep) nextWatt = prevWatt + if (wattDiff > 0) maxWattStep else -maxWattStep
+        smoothedAmp = nextAmp
+        smoothedWatt = nextWatt
 
         val signedAmp = smoothedAmp ?: rawSignedAmp
         val signedMa = (signedAmp * 1000.0).toInt()
