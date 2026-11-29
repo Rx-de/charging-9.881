@@ -148,6 +148,7 @@ class OverlayService : Service() {
             }
         } catch (_: Exception) {
         }
+        try { updateThread.quitSafely() } catch (_: Exception) {}
     }
 
     private fun startForegroundSafe() {
@@ -204,10 +205,17 @@ class OverlayService : Service() {
     }
 
     private val updateHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val updateThread = android.os.HandlerThread("overlay-update").apply { start() }
+    private val bgHandler = android.os.Handler(updateThread.looper)
+    @Volatile private var latestInfo: BatteryHelper.BatteryData? = null
     private val fastUpdateRunnable = object : Runnable {
         override fun run() {
             if (!isRunning) return
-            refreshOverlayNow()
+            bgHandler.post {
+                val info = readBatteryInfoNow() ?: return@post
+                latestInfo = info
+                updateHandler.post { renderOverlay(info) }
+            }
             updateHandler.postDelayed(this, 1000L)
         }
     }
@@ -219,12 +227,37 @@ class OverlayService : Service() {
 
     private fun stopFastUpdates() {
         updateHandler.removeCallbacks(fastUpdateRunnable)
+        bgHandler.removeCallbacksAndMessages(null)
     }
 
     private fun refreshOverlayNow() {
+        bgHandler.post {
+            val info = readBatteryInfoNow() ?: return@post
+            latestInfo = info
+            updateHandler.post { renderOverlay(info) }
+        }
+    }
+
+    private fun readBatteryInfoNow(): BatteryHelper.BatteryData? {
+        return try {
+            val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+            BatteryHelper.getBatteryInfo(this, sticky)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun renderOverlay(info: BatteryHelper.BatteryData) {
         try {
-            val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            if (sticky != null) updateOverlayData(sticky)
+            tvStatus.text = "● ${info.statusLabel}"
+            tvWatt.text = String.format("%.2f W", info.watt)
+            when (info.statusLabel) {
+                "CHARGING" -> tvWatt.setTextColor(Color.parseColor("#00E676"))
+                "DISCHARGING" -> tvWatt.setTextColor(Color.parseColor("#FFD54F"))
+                else -> tvWatt.setTextColor(Color.parseColor("#4FC3F7"))
+            }
+            tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
+            tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
         } catch (_: Exception) {
         }
     }
@@ -254,6 +287,8 @@ class OverlayService : Service() {
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
+        var isDragging = false
+        var lastMoveApplyMs = 0L
 
         rootLayout.setOnTouchListener { _, event ->
             if (isLocked) return@setOnTouchListener false
@@ -267,6 +302,7 @@ class OverlayService : Service() {
                         return@setOnTouchListener true
                     }
                     lastTapTime = now
+                    isDragging = false
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
@@ -274,19 +310,31 @@ class OverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - initialTouchX
+                    val dy = event.rawY - initialTouchY
+                    if (!isDragging && (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(3))) {
+                        isDragging = true
+                    }
+                    if (!isDragging) return@setOnTouchListener true
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastMoveApplyMs < 16L) return@setOnTouchListener true
+                    lastMoveApplyMs = now
                     val metrics = resources.displayMetrics
                     val maxX = (metrics.widthPixels - overlayView.width).coerceAtLeast(0)
                     val maxY = (metrics.heightPixels - overlayView.height).coerceAtLeast(0)
-                    params.x = (initialX + (event.rawX - initialTouchX).toInt()).coerceIn(0, maxX)
-                    params.y = (initialY + (event.rawY - initialTouchY).toInt()).coerceIn(0, maxY)
+                    params.x = (initialX + dx.toInt()).coerceIn(0, maxX)
+                    params.y = (initialY + dy.toInt()).coerceIn(0, maxY)
                     try {
                         windowManager.updateViewLayout(overlayView, params)
                     } catch (_: Exception) {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    savePosition(resources.configuration.orientation, params.x, params.y)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) {
+                        savePosition(resources.configuration.orientation, params.x, params.y)
+                    }
+                    isDragging = false
                     true
                 }
                 else -> false
@@ -351,20 +399,13 @@ class OverlayService : Service() {
     }
 
     private fun updateOverlayData(intent: Intent) {
-        try {
-            val info = BatteryHelper.getBatteryInfo(this, intent)
-            tvStatus.text = "● ${info.statusLabel}"
-            tvWatt.text = String.format("%.2f W", info.watt)
-
-            when (info.statusLabel) {
-                "CHARGING" -> tvWatt.setTextColor(Color.parseColor("#00E676"))
-                "DISCHARGING" -> tvWatt.setTextColor(Color.parseColor("#FFD54F"))
-                else -> tvWatt.setTextColor(Color.parseColor("#4FC3F7"))
+        bgHandler.post {
+            try {
+                val info = BatteryHelper.getBatteryInfo(this, intent)
+                latestInfo = info
+                updateHandler.post { renderOverlay(info) }
+            } catch (_: Exception) {
             }
-
-            tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
-            tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
-        } catch (_: Exception) {
         }
     }
 

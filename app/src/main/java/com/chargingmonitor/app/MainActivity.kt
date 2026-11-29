@@ -1,4 +1,4 @@
-﻿package com.chargingmonitor.app
+package com.chargingmonitor.app
 
 import android.Manifest
 import android.app.Activity
@@ -35,9 +35,18 @@ class MainActivity : Activity() {
 
     private var isReceiverRegistered = false
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val bgThread = android.os.HandlerThread("main-battery").apply { start() }
+    private val bgHandler = android.os.Handler(bgThread.looper)
+    @Volatile private var lastRenderMs = 0L
     private val fastUpdateRunnable = object : Runnable {
         override fun run() {
-            refreshBatteryFromSticky()
+            bgHandler.post {
+                try {
+                    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return@post
+                    val info = BatteryHelper.getBatteryInfo(this@MainActivity, sticky)
+                    uiHandler.post { renderInfo(info) }
+                } catch (_: Exception) {}
+            }
             uiHandler.postDelayed(this, 1000L)
         }
     }
@@ -135,6 +144,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try { bgThread.quitSafely() } catch (_: Exception) {}
         try {
             Shizuku.removeRequestPermissionResultListener(shizukuPermissionResultListener)
         } catch (_: Throwable) {
@@ -154,10 +164,13 @@ class MainActivity : Activity() {
     }
 
     private fun refreshBatteryFromSticky() {
-        try {
-            val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            if (sticky != null) updateUI(sticky)
-        } catch (_: Exception) {
+        bgHandler.post {
+            try {
+                val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return@post
+                val info = BatteryHelper.getBatteryInfo(this, sticky)
+                uiHandler.post { renderInfo(info) }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -233,9 +246,18 @@ class MainActivity : Activity() {
     }
 
     private fun updateUI(intent: Intent) {
-        try {
-            val info = BatteryHelper.getBatteryInfo(this, intent)
+        bgHandler.post {
+            try {
+                val info = BatteryHelper.getBatteryInfo(this, intent)
+                uiHandler.post { renderInfo(info) }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
 
+    private fun renderInfo(info: BatteryHelper.BatteryData) {
+        try {
             when (info.accessMode) {
                 BatteryHelper.AccessMode.ROOT -> {
                     tvAccessBadge.text = "ROOT (KERNEL)"
@@ -252,8 +274,6 @@ class MainActivity : Activity() {
             }
 
             tvStatus.text = info.statusLabel
-            tvStatus.setTextColor(Color.parseColor("#00E676"))
-
             tvWatt.text = String.format("%.2f W", info.watt)
             when (info.statusLabel) {
                 "CHARGING" -> tvWatt.setTextColor(Color.parseColor("#00E676"))
@@ -265,15 +285,13 @@ class MainActivity : Activity() {
             tvVbus.text = info.vbusText
             tvCurrent.text = String.format("%.2f A (%d mA)", info.currentAmp, info.currentMa)
             tvCurrent.setTextColor(Color.parseColor("#00E676"))
-
             tvProtocol.text = info.protocolText
             tvLevelTemp.text = "${info.level}%  •  ${String.format("%.1f", info.temp)} °C"
             tvSourceHealth.text = "${info.sourceText}  •  ${info.healthText}"
             tvCycles.text = info.cyclesText
             tvBatteryHealth.text = info.batteryHealthPercentText
             tvDeviceName.text = "Device: ${info.deviceName}"
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
         }
     }
 }

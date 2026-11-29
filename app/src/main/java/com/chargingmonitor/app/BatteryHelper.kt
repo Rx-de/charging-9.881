@@ -231,13 +231,14 @@ object BatteryHelper {
             "/sys/class/power_supply/main/voltage_now",
             "/sys/class/power_supply/dc/voltage_now",
             "/sys/class/power_supply/usb/voltage_max",
-            "/sys/class/power_supply/battery/voltage_now"
+            "/sys/class/power_supply/pd/voltage_now",
+            "/sys/class/power_supply/pps/voltage_now"
         )
         for (p in vbusPaths) {
             val vRaw = readSysfsNode(p, hasRoot, hasShizuku)?.toLongOrNull()
             if (vRaw != null && vRaw > 0) {
                 vbusVolt = if (vRaw > 100000) vRaw / 1_000_000.0 else if (vRaw > 100) vRaw / 1000.0 else vRaw.toDouble()
-                if (p.contains("/usb/") || p.contains("/main/") || p.contains("/dc/")) break
+                if (p.contains("/usb/") || p.contains("/main/") || p.contains("/dc/") || p.contains("/pd/") || p.contains("/pps/")) break
             }
         }
         val vbusText = if (vbusVolt != null && isPlugged) String.format("%.2f V", vbusVolt) else "N/A"
