@@ -81,7 +81,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.08"
-                android:text="DISCHARGING"
+                android:text="--"
                 android:textColor="#00E676"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -92,7 +92,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:fontFeatureSettings="tnum"
-                android:text="0.00 W"
+                android:text="-- W"
                 android:textColor="#FFD54F"
                 android:textSize="36sp"
                 android:textStyle="bold" />
