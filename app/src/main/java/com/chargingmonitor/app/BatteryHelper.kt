@@ -424,8 +424,12 @@ object BatteryHelper {
             val isReportedDischarging = rawStatus == BatteryManager.BATTERY_STATUS_DISCHARGING
             val isReportedNotCharging = rawStatus == BatteryManager.BATTERY_STATUS_NOT_CHARGING
             val isReportedCharging = rawStatus == BatteryManager.BATTERY_STATUS_CHARGING
+            // Landscape bypass is easier to trigger: Samsung pause-PD can still
+            // report a small battery draw while the phone is laid on its side.
+            val lowPowerAmpLimit = if (isLandscape) 0.35 else 0.25
+            val lowPowerWattLimit = if (isLandscape) 2.0 else 1.2
             val isLowPowerCharge = isReportedCharging &&
-                (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2 || rawSignedAmp <= 0.05)
+                (ampMagnitude <= lowPowerAmpLimit || absBatteryWatt <= lowPowerWattLimit || rawSignedAmp <= 0.05)
             if (isReportedDischarging) {
                 if (dischargingStartMs == 0L) dischargingStartMs = now
             } else {
@@ -456,7 +460,7 @@ object BatteryHelper {
                 highPowerStartMs = 0L
                 // Samsung "pause USB PD" may still be reported as USB plugged; allow inferred bypass here.
                 val likelyUsbPcBypass = pct < 95 && stableLowPowerState &&
-                    (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2)
+                    (ampMagnitude <= lowPowerAmpLimit || absBatteryWatt <= lowPowerWattLimit)
                 if (likelyUsbPcBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
                     if (now - lowPowerStartMs >= 1500L) bypassLocked = true
@@ -475,9 +479,10 @@ object BatteryHelper {
             } else {
                 val likelyUsbPpsBypass = (isAc || usbRealType?.contains("PD", ignoreCase = true) == true || usbRealType?.contains("PPS", ignoreCase = true) == true) &&
                     pct < 95 &&
-                    (ampMagnitude <= 0.25 || absBatteryWatt <= 1.2 || isReportedNotCharging || rawSignedAmp <= 0.05) &&
+                    (ampMagnitude <= lowPowerAmpLimit || absBatteryWatt <= lowPowerWattLimit || isReportedNotCharging || rawSignedAmp <= 0.05) &&
                     stableLowPowerState
-                val canTriggerNonRootBypass = likelyUsbPpsBypass || (isLandscape && absBatteryWatt <= 0.45 && stableLowPowerState)
+                val canTriggerNonRootBypass = likelyUsbPpsBypass ||
+                    (isLandscape && absBatteryWatt <= lowPowerWattLimit && stableLowPowerState)
 
                 if (canTriggerNonRootBypass) {
                     if (lowPowerStartMs == 0L) lowPowerStartMs = now
