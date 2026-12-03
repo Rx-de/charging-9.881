@@ -198,14 +198,13 @@ object BatteryHelper {
         if (type.isBlank()) return 0
         val t = type.lowercase()
         if (nonCpuThermalTokens.any { t.contains(it) }) return 0
-        if (t == "ap") return 2
         val cpuTokens = arrayOf(
             "cpu", "core", "cluster", "tsens", "cpuss", "big", "little", "mid",
             "prime", "gold", "silver"
         )
         if (cpuTokens.any { t.contains(it) }) return 2
         val socTokens = arrayOf("soc", "apc", "ap-", "ap_", "_ap", "exynos", "mtk")
-        if (socTokens.any { t.contains(it) }) return 1
+        if (t == "ap" || socTokens.any { t.contains(it) }) return 1
         return 0
     }
 
@@ -322,24 +321,8 @@ object BatteryHelper {
         null
     }
 
-    private fun readZoneTempsPrivileged(
-        paths: List<String>,
-        hasRoot: Boolean,
-        hasShizuku: Boolean
-    ): List<Double> {
-        if (paths.isEmpty()) return emptyList()
-        val cmd = paths.joinToString("; ") { "cat \"$it/temp\" 2>/dev/null" }
-        val out = runPrivilegedCommand(cmd, hasRoot, hasShizuku) ?: return emptyList()
-        return out.lines().mapNotNull { line ->
-            val raw = line.trim().toLongOrNull() ?: return@mapNotNull null
-            normalizeThermal(raw)
-        }
-    }
-
-    // Without readable zone names there is no way to know exactly which sensor is
-    // the CPU. CPU clusters are the majority of thermal zones on these devices, so
-    // the median is far closer than the old "highest of everything" (which picked
-    // up charger/PA sensors). Battery-temp-matching zones are dropped first.
+    // Last resort when even the raw zone list cannot be read. CPU clusters are the
+    // majority of thermal zones, so the median is closer than "highest of all".
     private fun heuristicCpuTemp(
         batteryTemp: Double,
         hasRoot: Boolean,
@@ -391,24 +374,34 @@ object BatteryHelper {
 
         val privileged = hasRoot || hasShizuku
 
-        // Prefer the first CPU cluster zone (thermal_zone0-class). Taking the max
-        // picked the hottest big-core/SoC sensor and read ~15 °C hotter than AnTuTu.
-        var cpuPairs = readZonePairs(cpuThermalZones)
-        if (cpuPairs.isEmpty()) cpuPairs = readZonePairs(socThermalZones)
+        // 1) Zones whose type is clearly a CPU cluster (most reliable).
+        val cpuPairs = readZonePairs(cpuThermalZones)
         if (cpuPairs.isNotEmpty()) {
-            val value = cpuPairs.first().second
-            thermalDebugText = formatZonePairs(cpuPairs)
-            cachedCpuTemp = value.takeIf { it in 5.0..125.0 }
+            thermalDebugText = "cpu " + formatZonePairs(cpuPairs)
+            cachedCpuTemp = cpuPairs.first().second.takeIf { it in 5.0..125.0 }
             return cachedCpuTemp
         }
 
-        val privilegedCpu = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
-            .ifEmpty { readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku) }
-        if (privilegedCpu.isNotEmpty()) {
-            thermalDebugText = "cpu " + privilegedCpu.take(6).joinToString(" ") {
-                String.format("%.1f", it)
-            }
-            cachedCpuTemp = privilegedCpu.first().takeIf { it in 5.0..125.0 }
+        // 2) Raw thermal_zone order. AnTuTu shows the first CPU cluster sensor
+        // (thermal_zone0-class), and that value stays readable even when the
+        // "type" file is blocked. dumpsys only exposes the AP/SoC hotspot here,
+        // which reads ~20 °C hotter.
+        val allZones = readAllZonesOrdered(hasRoot, hasShizuku)
+        val rawPick = allZones.firstOrNull { (path, value) ->
+            val knownNonCpu = thermalZoneTypes[path]
+                ?.let { it.isNotBlank() && thermalTier(it) == 0 } == true
+            !knownNonCpu && value in 12.0..118.0 && abs(value - batteryTemp) > 0.7
+        }
+        if (rawPick != null) {
+            thermalDebugText = "raw " + formatZonePairs(allZones)
+            cachedCpuTemp = rawPick.second
+            return cachedCpuTemp
+        }
+
+        val socPairs = readZonePairs(socThermalZones)
+        if (socPairs.isNotEmpty()) {
+            thermalDebugText = "soc " + formatZonePairs(socPairs)
+            cachedCpuTemp = socPairs.first().second.takeIf { it in 5.0..125.0 }
             return cachedCpuTemp
         }
 
@@ -422,6 +415,8 @@ object BatteryHelper {
                 val soc = parsed.filter { thermalTier(it.first) == 1 }
                 val chosen = if (cpu.isNotEmpty()) cpu else soc
                 if (chosen.isNotEmpty()) {
+                    // dumpsys tends to expose the hottest SoC sensor (PA/charger path).
+                    // The first named entry tracks the little CPU cluster more closely.
                     cachedDumpCpuTemp = chosen.first().second
                     thermalDebugText = "svc " + chosen.take(8).joinToString(" ") {
                         "${it.first}=${String.format("%.1f", it.second)}"
@@ -441,6 +436,29 @@ object BatteryHelper {
             return cachedCpuTemp
         }
         return cachedCpuTemp
+    }
+
+    private fun readAllZonesOrdered(
+        hasRoot: Boolean,
+        hasShizuku: Boolean
+    ): List<Pair<String, Double>> {
+        val ordered = allThermalZones.sortedBy { zoneIndex(File(it).name) }
+        var pairs = readZonePairs(ordered)
+        if (pairs.isEmpty() && (hasRoot || hasShizuku)) {
+            val out = runPrivilegedCommand(
+                "for z in /sys/class/thermal/thermal_zone*; do v=\$(cat \"\$z/temp\" 2>/dev/null); echo \"\$z|\$v\"; done",
+                hasRoot,
+                hasShizuku
+            )
+            out?.lines()?.forEach { line ->
+                val parts = line.split("|", limit = 2)
+                if (parts.size < 2) return@forEach
+                val raw = parts[1].trim().toLongOrNull() ?: return@forEach
+                normalizeThermal(raw)?.let { pairs.add(parts[0].trim() to it) }
+            }
+            pairs = pairs.sortedBy { zoneIndex(File(it.first).name) }
+        }
+        return pairs
     }
 
     private fun readZonePairs(paths: List<String>): List<Pair<String, Double>> =
