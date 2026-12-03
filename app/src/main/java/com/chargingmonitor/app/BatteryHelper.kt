@@ -38,6 +38,7 @@ object BatteryHelper {
         val protocolText: String,
         val level: Int,
         val temp: Double,
+        val cpuTemp: Double?,
         val sourceText: String,
         val healthText: String,
         val cyclesText: String,
@@ -72,6 +73,9 @@ object BatteryHelper {
     private var cachedBhText: String = "N/A"
     private var cachedCyclesText: String = "N/A"
     private var lastDumpsysCheckMs = 0L
+
+    private var cachedCpuTemp: Double? = null
+    private var lastCpuTempReadMs = 0L
 
     private fun normalizeUsbVoltage(raw: Long): Double = when {
         raw > 100000 -> raw / 1_000_000.0
@@ -145,6 +149,88 @@ object BatteryHelper {
         val reading = UsbReading(vbusVolt, powerVolt, amp)
         cachedUsbReading = reading
         return reading
+    }
+
+    private fun normalizeThermal(raw: Long): Double? {
+        if (raw <= 0) return null
+        var celsius = when {
+            raw >= 1000 -> raw / 1000.0
+            raw >= 100 -> raw / 10.0
+            else -> raw.toDouble()
+        }
+        // Some vendor nodes use 0.01°C instead of millidegrees.
+        if (celsius < 10.0 && raw >= 1000) celsius = raw / 100.0
+        return celsius.takeIf { it in 1.0..150.0 }
+    }
+
+    private fun isCpuThermalType(type: String): Boolean {
+        val t = type.lowercase()
+        if (t.contains("gpu") || t.contains("battery") || t.contains("charger") ||
+            t.contains("usb") || t.contains("pa") || t.contains("back")) {
+            return false
+        }
+        return t.contains("cpu") || t.contains("soc") || t.contains("ap") ||
+            t.contains("cluster") || t.contains("tsens") || t.contains("exynos") ||
+            t.contains("mtkts") || t.contains("big") || t.contains("little") ||
+            t.contains("core")
+    }
+
+    // CPU temp is read from thermal zones. Direct reads work on many devices even
+    // without root; privileged shell is only a fallback and is throttled.
+    private fun readCpuTempCached(hasRoot: Boolean, hasShizuku: Boolean, nowMs: Long): Double? {
+        if (lastCpuTempReadMs != 0L && nowMs - lastCpuTempReadMs < 2000L) {
+            return cachedCpuTemp
+        }
+        lastCpuTempReadMs = nowMs
+
+        val readings = mutableListOf<Pair<String, Double>>()
+        val zones = try {
+            File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") }
+        } catch (_: Exception) {
+            null
+        }
+        zones?.forEach { zone ->
+            try {
+                val typeFile = File(zone, "type")
+                val tempFile = File(zone, "temp")
+                if (typeFile.canRead() && tempFile.canRead()) {
+                    val type = typeFile.readText().trim()
+                    val raw = tempFile.readText().trim().toLongOrNull() ?: return@forEach
+                    normalizeThermal(raw)?.let { readings.add(type to it) }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (readings.isEmpty() && (hasRoot || hasShizuku)) {
+            val cmd = "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \$z/type 2>/dev/null); v=\$(cat \$z/temp 2>/dev/null); echo \"\$t:\$v\"; done"
+            val out = runPrivilegedCommand(cmd, hasRoot, hasShizuku)
+            out?.lines()?.forEach { line ->
+                val separator = line.lastIndexOf(':')
+                if (separator <= 0) return@forEach
+                val type = line.substring(0, separator).trim()
+                val raw = line.substring(separator + 1).trim().toLongOrNull() ?: return@forEach
+                normalizeThermal(raw)?.let { readings.add(type to it) }
+            }
+        }
+
+        if (readings.isEmpty()) {
+            cachedCpuTemp = null
+            return null
+        }
+
+        val cpuReadings = readings.filter { isCpuThermalType(it.first) }
+        val pool = if (cpuReadings.isNotEmpty()) {
+            cpuReadings
+        } else {
+            readings.filter { (type, _) ->
+                val t = type.lowercase()
+                !t.contains("gpu") && !t.contains("battery") && !t.contains("charger") &&
+                    !t.contains("usb") && !t.contains("pa") && !t.contains("back")
+            }
+        }
+        cachedCpuTemp = pool.maxOfOrNull { it.second }?.takeIf { it in 1.0..150.0 }
+        return cachedCpuTemp
     }
 
     fun deviceName(): String {
@@ -331,6 +417,7 @@ object BatteryHelper {
             cachedUsbReading = null
         }
         val usbReading = readUsbReadingCached(hasRoot, hasShizuku, isPlugged, nowMs)
+        val cpuTemp = readCpuTempCached(hasRoot, hasShizuku, nowMs)
         val vbusVolt = usbReading.vbusVolt
         val powerVolt = usbReading.powerVolt
         val usbAmp = usbReading.amp
@@ -570,6 +657,7 @@ object BatteryHelper {
             protocolText = protocolText,
             level = pct,
             temp = temp,
+            cpuTemp = cpuTemp,
             sourceText = sourceText,
             healthText = healthText,
             cyclesText = cachedCyclesText,
