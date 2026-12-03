@@ -116,7 +116,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Tegangan Baterai"
+                    android:text="Tegangan Battery"
                     android:textColor="#8A94A6"
                     android:textSize="12sp" />
 
@@ -247,7 +247,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="3dp"
                 android:layout_marginBottom="12dp"
-                android:text="Baterai  •  Baik (Good)"
+                android:text="Battery  •  Baik (Good)"
                 android:textColor="#FFFFFF"
                 android:textSize="15sp"
                 android:textStyle="bold" />
