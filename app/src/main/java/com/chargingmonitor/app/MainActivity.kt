@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -32,6 +33,7 @@ class MainActivity : Activity() {
     private lateinit var tvCycles: TextView
     private lateinit var tvBatteryHealth: TextView
     private lateinit var tvDeviceName: TextView
+    private lateinit var tvThermalDebug: TextView
 
     private var isReceiverRegistered = false
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -93,6 +95,7 @@ class MainActivity : Activity() {
         tvCycles = findViewById(R.id.tvCycles)
         tvBatteryHealth = findViewById(R.id.tvBatteryHealth)
         tvDeviceName = findViewById(R.id.tvDeviceName)
+        tvThermalDebug = findViewById(R.id.tvThermalDebug)
 
         requestNotificationPermissionIfNeeded()
         setupShizuku()
@@ -296,7 +299,13 @@ class MainActivity : Activity() {
             tvCurrent.setTextColor(Color.parseColor("#00E676"))
             tvProtocol.text = info.protocolText
             val cpuTempText = info.cpuTemp?.let { String.format("%.1f °C", it) } ?: "N/A"
-            tvLevelTemp.text = "${info.level}%  •  Battery ${String.format("%.1f", info.temp)} °C / CPU $cpuTempText"
+            tvLevelTemp.text = "Battery ${String.format("%.1f", info.temp)} °C / CPU $cpuTempText"
+            if (info.cpuTemp == null && info.thermalDebug.isNotBlank()) {
+                tvThermalDebug.text = info.thermalDebug
+                tvThermalDebug.visibility = View.VISIBLE
+            } else {
+                tvThermalDebug.visibility = View.GONE
+            }
             tvSourceHealth.text = "${info.sourceText}  •  ${info.healthText}"
             tvCycles.text = info.cyclesText
             tvBatteryHealth.text = info.batteryHealthPercentText
