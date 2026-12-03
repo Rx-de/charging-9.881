@@ -659,12 +659,23 @@ object BatteryHelper {
             plugChangeMs = nowMs
             lastUsbReadMs = 0L
             cachedUsbReading = null
+            // Do not carry the previous cable's USB wattage into the new session.
+            smoothedUsbWatt = null
         }
         val usbReading = readUsbReadingCached(hasRoot, hasShizuku, isPlugged, nowMs)
         val cpuTemp = readCpuTempCached(hasRoot, hasShizuku, temp, nowMs)
         val vbusVolt = usbReading.vbusVolt
         val powerVolt = usbReading.powerVolt
-        val usbAmp = usbReading.amp
+        var usbAmp = usbReading.amp
+        // Samsung's usb/current_now often reports a tiny port current (e.g. 34 mA)
+        // even while the battery is taking 2.2 A over PPS. When VBUS is high and the
+        // battery current is clearly larger, use the battery current for the USB
+        // wattage instead of showing a bogus 0.3 W.
+        if (isPlugged && vbusVolt != null && vbusVolt > 6.5 &&
+            ampMagnitude > 0.5 && (usbAmp == null || usbAmp < 0.1)
+        ) {
+            usbAmp = ampMagnitude
+        }
         val rawUsbWatt = if (isPlugged && powerVolt != null && usbAmp != null && usbAmp > 0) {
             val product = powerVolt * usbAmp
             // Reject impossible products instead of showing e.g. 300 W from a bad node.
@@ -692,12 +703,19 @@ object BatteryHelper {
 
             if (rawUsbWatt != null) {
                 val prevUsbWatt = smoothedUsbWatt ?: rawUsbWatt
-                var nextUsbWatt = prevUsbWatt + alpha * (rawUsbWatt - prevUsbWatt)
-                val usbDiff = nextUsbWatt - prevUsbWatt
-                if (abs(usbDiff) > maxWattStep) {
-                    nextUsbWatt = prevUsbWatt + if (usbDiff > 0) maxWattStep else -maxWattStep
+                // PPS negotiation causes large jumps (0.3 W -> 19 W). Ramping those
+                // at 1 W/900 ms looks stuck, so snap on big changes and smooth only
+                // small fluctuations.
+                if (abs(rawUsbWatt - prevUsbWatt) > 5.0) {
+                    smoothedUsbWatt = rawUsbWatt
+                } else {
+                    var nextUsbWatt = prevUsbWatt + alpha * (rawUsbWatt - prevUsbWatt)
+                    val usbDiff = nextUsbWatt - prevUsbWatt
+                    if (abs(usbDiff) > maxWattStep) {
+                        nextUsbWatt = prevUsbWatt + if (usbDiff > 0) maxWattStep else -maxWattStep
+                    }
+                    smoothedUsbWatt = nextUsbWatt
                 }
-                smoothedUsbWatt = nextUsbWatt
             } else {
                 smoothedUsbWatt = null
             }
