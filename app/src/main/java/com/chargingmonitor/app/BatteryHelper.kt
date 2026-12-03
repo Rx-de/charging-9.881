@@ -405,7 +405,7 @@ object BatteryHelper {
             return cachedCpuTemp
         }
 
-        if (privileged && (cachedDumpMs == 0L || nowMs - cachedDumpMs >= 10_000L)) {
+        if (privileged && (cachedDumpMs == 0L || nowMs - cachedDumpMs >= 2_000L)) {
             cachedDumpMs = nowMs
             cachedDumpCpuTemp = null
             for (cmd in arrayOf("dumpsys thermalservice", "dumpsys thermal")) {
@@ -415,17 +415,23 @@ object BatteryHelper {
                 val soc = parsed.filter { thermalTier(it.first) == 1 }
                 val chosen = if (cpu.isNotEmpty()) cpu else soc
                 if (chosen.isNotEmpty()) {
-                    // dumpsys tends to expose the hottest SoC sensor (PA/charger path).
-                    // The first named entry tracks the little CPU cluster more closely.
-                    cachedDumpCpuTemp = chosen.first().second
+                    // Samsung exposes several zones all named "AP": the first is the
+                    // SoC hotspot (~45 °C), the cooler one tracks the CPU cluster and
+                    // matches AnTuTu (~32–37 °C). Use the coolest generic AP/SoC entry,
+                    // but keep the first entry when names are real CPU clusters.
+                    cachedDumpCpuTemp = if (cpu.isNotEmpty()) {
+                        chosen.first().second
+                    } else {
+                        chosen.minOf { it.second }
+                    }
                     thermalDebugText = "svc " + chosen.take(8).joinToString(" ") {
                         "${it.first}=${String.format("%.1f", it.second)}"
-                    }
+                    } + " → " + String.format("%.1f", cachedDumpCpuTemp)
                     break
                 }
             }
         }
-        if (privileged && cachedDumpCpuTemp != null && nowMs - cachedDumpMs < 20_000L) {
+        if (privileged && cachedDumpCpuTemp != null && nowMs - cachedDumpMs < 4_000L) {
             cachedCpuTemp = cachedDumpCpuTemp
             return cachedCpuTemp
         }
