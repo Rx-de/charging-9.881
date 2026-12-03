@@ -229,9 +229,9 @@
                 android:layout_marginTop="3dp"
                 android:layout_marginBottom="12dp"
                 android:fontFeatureSettings="tnum"
-                android:text="0%  •  Battery 0.0 °C / CPU N/A"
+                android:text="Battery 0.0 °C / CPU N/A"
                 android:textColor="#FFFFFF"
-                android:textSize="13.5sp"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -319,6 +319,17 @@
             android:text="Device: -"
             android:textColor="#8A94A6"
             android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvThermalDebug"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center"
+            android:textIsSelectable="true"
+            android:visibility="gone"
+            android:textColor="#5A6472"
+            android:textSize="10sp" />
 
     </LinearLayout>
 </ScrollView>
