@@ -80,6 +80,7 @@ object BatteryHelper {
     private var cpuThermalZones: List<String> = emptyList()
     private var socThermalZones: List<String> = emptyList()
     private var allThermalZones: List<String> = emptyList()
+    private val thermalZoneTypes = mutableMapOf<String, String>()
     private var cachedDumpCpuTemp: Double? = null
     private var cachedDumpMs = 0L
     private var lastThermalMapMs = 0L
@@ -249,7 +250,7 @@ object BatteryHelper {
         val zones = try {
             File("/sys/class/thermal")
                 .listFiles { f -> f.name.startsWith("thermal_zone") }
-                ?.sortedBy { it.name }
+                ?.sortedBy { zoneIndex(it.name) }
         } catch (_: Exception) {
             null
         }
@@ -296,13 +297,23 @@ object BatteryHelper {
                 if (path.isEmpty()) return@forEach
                 map[path] = parts.getOrNull(1)?.trim().orEmpty()
             }
-            if (map.isNotEmpty()) allThermalZones = map.keys.toList()
+            if (map.isNotEmpty()) {
+                allThermalZones = map.keys.sortedBy { zoneIndex(File(it).name) }
+            }
         }
 
         if (map.isEmpty()) return
-        cpuThermalZones = map.filterValues { thermalTier(it) == 2 }.keys.toList()
-        socThermalZones = map.filterValues { thermalTier(it) == 1 }.keys.toList()
+        thermalZoneTypes.clear()
+        thermalZoneTypes.putAll(map)
+        // Keep numeric zone order so the first CPU zone is thermal_zone0-class
+        // (little cluster), which is what AnTuTu displays on Samsung.
+        val ordered = map.entries.sortedBy { zoneIndex(File(it.key).name) }
+        cpuThermalZones = ordered.filter { thermalTier(it.value) == 2 }.map { it.key }
+        socThermalZones = ordered.filter { thermalTier(it.value) == 1 }.map { it.key }
     }
+
+    private fun zoneIndex(name: String): Int =
+        name.removePrefix("thermal_zone").toIntOrNull() ?: Int.MAX_VALUE
 
     private fun readZoneTemp(path: String): Double? = try {
         val raw = File(path, "temp").readText().trim().toLongOrNull()
@@ -310,9 +321,6 @@ object BatteryHelper {
     } catch (_: Exception) {
         null
     }
-
-    private fun readZoneTemps(paths: List<String>): List<Double> =
-        paths.mapNotNull { readZoneTemp(it) }
 
     private fun readZoneTempsPrivileged(
         paths: List<String>,
@@ -353,10 +361,7 @@ object BatteryHelper {
                 normalizeThermal(raw)?.let { pairs.add(parts[0].trim() to it) }
             }
         }
-        thermalDebugText = "zones ${allThermalZones.size}/${pairs.size}: " +
-            pairs.take(8).joinToString(" ") { (path, value) ->
-                "${File(path).name.removePrefix("thermal_zone")}=${String.format("%.1f", value)}"
-            }
+        thermalDebugText = "med ${pairs.size}z " + formatZonePairs(pairs)
         val values = pairs.map { it.second }.filter { it in 12.0..118.0 }.sorted()
         if (values.isEmpty()) return null
         val withoutBattery = values.filter { abs(it - batteryTemp) > 0.7 }
@@ -386,15 +391,24 @@ object BatteryHelper {
 
         val privileged = hasRoot || hasShizuku
 
-        var named = readZoneTemps(cpuThermalZones)
-        if (named.isEmpty()) named = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
-        if (named.isEmpty()) {
-            named = readZoneTemps(socThermalZones)
-            if (named.isEmpty()) named = readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku)
+        // Prefer the first CPU cluster zone (thermal_zone0-class). Taking the max
+        // picked the hottest big-core/SoC sensor and read ~15 °C hotter than AnTuTu.
+        var cpuPairs = readZonePairs(cpuThermalZones)
+        if (cpuPairs.isEmpty()) cpuPairs = readZonePairs(socThermalZones)
+        if (cpuPairs.isNotEmpty()) {
+            val value = cpuPairs.first().second
+            thermalDebugText = formatZonePairs(cpuPairs)
+            cachedCpuTemp = value.takeIf { it in 5.0..125.0 }
+            return cachedCpuTemp
         }
-        if (named.isNotEmpty()) {
-            cachedCpuTemp = named.maxOrNull()?.takeIf { it in 5.0..125.0 }
-            thermalDebugText = "cpu zones ${cpuThermalZones.size}/${allThermalZones.size}"
+
+        val privilegedCpu = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
+            .ifEmpty { readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku) }
+        if (privilegedCpu.isNotEmpty()) {
+            thermalDebugText = "cpu " + privilegedCpu.take(6).joinToString(" ") {
+                String.format("%.1f", it)
+            }
+            cachedCpuTemp = privilegedCpu.first().takeIf { it in 5.0..125.0 }
             return cachedCpuTemp
         }
 
@@ -408,14 +422,16 @@ object BatteryHelper {
                 val soc = parsed.filter { thermalTier(it.first) == 1 }
                 val chosen = if (cpu.isNotEmpty()) cpu else soc
                 if (chosen.isNotEmpty()) {
-                    cachedDumpCpuTemp = chosen.maxOf { it.second }
+                    cachedDumpCpuTemp = chosen.first().second
+                    thermalDebugText = "svc " + chosen.take(8).joinToString(" ") {
+                        "${it.first}=${String.format("%.1f", it.second)}"
+                    }
                     break
                 }
             }
         }
         if (privileged && cachedDumpCpuTemp != null && nowMs - cachedDumpMs < 20_000L) {
             cachedCpuTemp = cachedDumpCpuTemp
-            thermalDebugText = "thermal service"
             return cachedCpuTemp
         }
 
@@ -426,6 +442,16 @@ object BatteryHelper {
         }
         return cachedCpuTemp
     }
+
+    private fun readZonePairs(paths: List<String>): List<Pair<String, Double>> =
+        paths.mapNotNull { path -> readZoneTemp(path)?.let { path to it } }
+
+    private fun formatZonePairs(pairs: List<Pair<String, Double>>): String =
+        pairs.take(8).joinToString(" ") { (path, value) ->
+            val label = thermalZoneTypes[path]?.takeIf { it.isNotBlank() }
+                ?: ("z" + zoneIndex(File(path).name))
+            "$label=${String.format("%.1f", value)}"
+        }
 
     fun deviceName(): String {
         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
