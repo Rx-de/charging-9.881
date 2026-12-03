@@ -295,7 +295,8 @@ class MainActivity : Activity() {
             tvCurrent.text = String.format("%.2f A (%d mA)", info.currentAmp, info.currentMa)
             tvCurrent.setTextColor(Color.parseColor("#00E676"))
             tvProtocol.text = info.protocolText
-            tvLevelTemp.text = "${info.level}%  •  ${String.format("%.1f", info.temp)} °C"
+            val cpuTempText = info.cpuTemp?.let { String.format("%.1f °C", it) } ?: "N/A"
+            tvLevelTemp.text = "${info.level}%  •  Baterai ${String.format("%.1f", info.temp)} °C\nCPU $cpuTempText"
             tvSourceHealth.text = "${info.sourceText}  •  ${info.healthText}"
             tvCycles.text = info.cyclesText
             tvBatteryHealth.text = info.batteryHealthPercentText
