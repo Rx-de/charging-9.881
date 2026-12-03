@@ -229,9 +229,9 @@
                 android:layout_marginTop="3dp"
                 android:layout_marginBottom="12dp"
                 android:fontFeatureSettings="tnum"
-                android:text="Battery 0.0 °C / CPU N/A"
+                android:text="85%  •  Battery 32.0 °C / CPU 45.0 °C"
                 android:textColor="#FFFFFF"
-                android:textSize="15sp"
+                android:textSize="13.5sp"
                 android:textStyle="bold" />
 
             <TextView
