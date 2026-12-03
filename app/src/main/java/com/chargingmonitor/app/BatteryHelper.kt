@@ -39,6 +39,7 @@ object BatteryHelper {
         val level: Int,
         val temp: Double,
         val cpuTemp: Double?,
+        val thermalDebug: String,
         val sourceText: String,
         val healthText: String,
         val cyclesText: String,
@@ -76,10 +77,13 @@ object BatteryHelper {
 
     private var cachedCpuTemp: Double? = null
     private var lastCpuTempReadMs = 0L
-    private var lastCpuFallbackMs = 0L
     private var cpuThermalZones: List<String> = emptyList()
     private var socThermalZones: List<String> = emptyList()
+    private var allThermalZones: List<String> = emptyList()
+    private var cachedDumpCpuTemp: Double? = null
+    private var cachedDumpMs = 0L
     private var lastThermalMapMs = 0L
+    private var thermalDebugText = ""
 
     private fun normalizeUsbVoltage(raw: Long): Double = when {
         raw > 100000 -> raw / 1_000_000.0
@@ -193,6 +197,7 @@ object BatteryHelper {
         if (type.isBlank()) return 0
         val t = type.lowercase()
         if (nonCpuThermalTokens.any { t.contains(it) }) return 0
+        if (t == "ap") return 2
         val cpuTokens = arrayOf(
             "cpu", "core", "cluster", "tsens", "cpuss", "big", "little", "mid",
             "prime", "gold", "silver"
@@ -203,44 +208,82 @@ object BatteryHelper {
         return 0
     }
 
+    private fun normalizeDumpTemp(value: Double?): Double? {
+        if (value == null) return null
+        val celsius = if (value > 1000.0) value / 1000.0 else value
+        return celsius.takeIf { it in 1.0..150.0 }
+    }
+
+    // dumpsys format varies by Android version:
+    //   Temperature{cpu=45.0, type=0, status=0}            (Android 13+)
+    //   Temperature{mValue=45.0, mType=0, mName=cpu, ...}  (older)
     private fun parseThermalDump(dump: String): List<Pair<String, Double>> {
+        val result = mutableListOf<Pair<String, Double>>()
+        val compactRegex = Regex("""\{([A-Za-z0-9_\-]+)=([-+]?[0-9]*\.?[0-9]+)""")
         val valueRegex = Regex("""mValue=([-+]?[0-9]*\.?[0-9]+)""")
         val nameRegex = Regex("""mName=([^,}]+)""")
-        val result = mutableListOf<Pair<String, Double>>()
-        dump.lines().forEach { line ->
-            if (!line.contains("mValue") || !line.contains("mName")) return@forEach
-            val value = valueRegex.find(line)?.groupValues?.get(1)?.toDoubleOrNull() ?: return@forEach
-            val name = nameRegex.find(line)?.groupValues?.get(1)?.trim()?.trim('"') ?: return@forEach
-            val celsius = if (value > 1000.0) value / 1000.0 else value
-            if (name.isNotEmpty() && celsius in 1.0..150.0) result.add(name to celsius)
+        dump.lineSequence().forEach { line ->
+            if (line.contains("Temperature{")) {
+                compactRegex.findAll(line).forEach { m ->
+                    val name = m.groupValues[1].trim()
+                    val skip = name == "type" || name == "status" ||
+                        name == "mType" || name == "mStatus" || name == "mValue"
+                    if (!skip && name.isNotEmpty()) {
+                        normalizeDumpTemp(m.groupValues[2].toDoubleOrNull())?.let { result.add(name to it) }
+                    }
+                }
+            }
+            if (line.contains("mValue") && line.contains("mName")) {
+                val name = nameRegex.find(line)?.groupValues?.get(1)?.trim()?.trim('"')
+                val value = valueRegex.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
+                if (!name.isNullOrEmpty()) {
+                    normalizeDumpTemp(value)?.let { result.add(name to it) }
+                }
+            }
         }
         return result
     }
 
     private fun refreshThermalZoneMap(hasRoot: Boolean, hasShizuku: Boolean) {
+        val privileged = hasRoot || hasShizuku
         val zones = try {
             File("/sys/class/thermal")
                 .listFiles { f -> f.name.startsWith("thermal_zone") }
                 ?.sortedBy { it.name }
         } catch (_: Exception) {
             null
-        } ?: return
-        if (zones.isEmpty()) return
-
-        val map = linkedMapOf<String, String>()
-        val unknown = mutableListOf<File>()
-        zones.forEach { zone ->
-            val type = try {
-                File(zone, "type").readText().trim()
-            } catch (_: Exception) {
-                ""
-            }
-            if (type.isEmpty()) unknown.add(zone) else map[zone.absolutePath] = type
         }
 
-        // Zone types are static, so a single shell round-trip labels every zone and
-        // the 2s refresh afterwards only reads temp files (works without root).
-        if (unknown.isNotEmpty() && (hasRoot || hasShizuku)) {
+        val map = linkedMapOf<String, String>()
+        if (!zones.isNullOrEmpty()) {
+            allThermalZones = zones.map { it.absolutePath }
+            val unknown = mutableListOf<File>()
+            zones.forEach { zone ->
+                val type = try {
+                    File(zone, "type").readText().trim()
+                } catch (_: Exception) {
+                    ""
+                }
+                if (type.isEmpty()) unknown.add(zone) else map[zone.absolutePath] = type
+            }
+
+            // Zone types are static, so a single shell round-trip labels every zone
+            // and the 2s refresh afterwards only reads temp files.
+            if (unknown.isNotEmpty() && privileged) {
+                val out = runPrivilegedCommand(
+                    "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \"\$z/type\" 2>/dev/null); echo \"\$z|\$t\"; done",
+                    hasRoot,
+                    hasShizuku
+                )
+                out?.lines()?.forEach { line ->
+                    val parts = line.split("|", limit = 2)
+                    if (parts.size < 2) return@forEach
+                    val type = parts[1].trim()
+                    if (type.isNotEmpty()) map[parts[0].trim()] = type
+                }
+            }
+        } else if (privileged) {
+            // Some ROMs deny directory listing to apps but allow the shell.
             val out = runPrivilegedCommand(
                 "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \"\$z/type\" 2>/dev/null); echo \"\$z|\$t\"; done",
                 hasRoot,
@@ -248,10 +291,12 @@ object BatteryHelper {
             )
             out?.lines()?.forEach { line ->
                 val parts = line.split("|", limit = 2)
-                if (parts.size < 2) return@forEach
-                val type = parts[1].trim()
-                if (type.isNotEmpty()) map[parts[0].trim()] = type
+                if (parts.isEmpty()) return@forEach
+                val path = parts[0].trim()
+                if (path.isEmpty()) return@forEach
+                map[path] = parts.getOrNull(1)?.trim().orEmpty()
             }
+            if (map.isNotEmpty()) allThermalZones = map.keys.toList()
         }
 
         if (map.isEmpty()) return
@@ -259,16 +304,15 @@ object BatteryHelper {
         socThermalZones = map.filterValues { thermalTier(it) == 1 }.keys.toList()
     }
 
+    private fun readZoneTemp(path: String): Double? = try {
+        val raw = File(path, "temp").readText().trim().toLongOrNull()
+        if (raw == null) null else normalizeThermal(raw)
+    } catch (_: Exception) {
+        null
+    }
+
     private fun readZoneTemps(paths: List<String>): List<Double> =
-        paths.mapNotNull { path ->
-            try {
-                val raw = File(path, "temp").readText().trim().toLongOrNull()
-                    ?: return@mapNotNull null
-                normalizeThermal(raw)
-            } catch (_: Exception) {
-                null
-            }
-        }
+        paths.mapNotNull { readZoneTemp(it) }
 
     private fun readZoneTempsPrivileged(
         paths: List<String>,
@@ -284,10 +328,50 @@ object BatteryHelper {
         }
     }
 
-    // CPU temp like AnTuTu: read thermal_zone*/temp and keep only CPU clusters by
-    // zone type. Types are resolved once (direct, then shell); an unreadable "type"
-    // file must never make us guess an arbitrary sensor and show a wrong number.
-    private fun readCpuTempCached(hasRoot: Boolean, hasShizuku: Boolean, nowMs: Long): Double? {
+    // Without readable zone names there is no way to know exactly which sensor is
+    // the CPU. CPU clusters are the majority of thermal zones on these devices, so
+    // the median is far closer than the old "highest of everything" (which picked
+    // up charger/PA sensors). Battery-temp-matching zones are dropped first.
+    private fun heuristicCpuTemp(
+        batteryTemp: Double,
+        hasRoot: Boolean,
+        hasShizuku: Boolean
+    ): Double? {
+        var pairs = allThermalZones.mapNotNullTo(mutableListOf()) { path ->
+            readZoneTemp(path)?.let { path to it }
+        }
+        if (pairs.isEmpty() && (hasRoot || hasShizuku)) {
+            val out = runPrivilegedCommand(
+                "for z in /sys/class/thermal/thermal_zone*; do v=\$(cat \"\$z/temp\" 2>/dev/null); echo \"\$z|\$v\"; done",
+                hasRoot,
+                hasShizuku
+            )
+            out?.lines()?.forEach { line ->
+                val parts = line.split("|", limit = 2)
+                if (parts.size < 2) return@forEach
+                val raw = parts[1].trim().toLongOrNull() ?: return@forEach
+                normalizeThermal(raw)?.let { pairs.add(parts[0].trim() to it) }
+            }
+        }
+        thermalDebugText = "zones ${allThermalZones.size}/${pairs.size}: " +
+            pairs.take(8).joinToString(" ") { (path, value) ->
+                "${File(path).name.removePrefix("thermal_zone")}=${String.format("%.1f", value)}"
+            }
+        val values = pairs.map { it.second }.filter { it in 12.0..118.0 }.sorted()
+        if (values.isEmpty()) return null
+        val withoutBattery = values.filter { abs(it - batteryTemp) > 0.7 }
+        val pool = if (withoutBattery.size >= 3) withoutBattery else values
+        return pool[pool.size / 2]
+    }
+
+    // CPU temp like AnTuTu: thermal_zone temp with zone names. Order of trust:
+    // labelled CPU zones -> ThermalService names -> median heuristic.
+    private fun readCpuTempCached(
+        hasRoot: Boolean,
+        hasShizuku: Boolean,
+        batteryTemp: Double,
+        nowMs: Long
+    ): Double? {
         if (lastCpuTempReadMs != 0L && nowMs - lastCpuTempReadMs < 2000L) {
             return cachedCpuTemp
         }
@@ -301,20 +385,22 @@ object BatteryHelper {
         }
 
         val privileged = hasRoot || hasShizuku
-        var temps = readZoneTemps(cpuThermalZones)
-        if (temps.isEmpty()) temps = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
-        if (temps.isEmpty()) {
-            temps = readZoneTemps(socThermalZones)
-            if (temps.isEmpty()) temps = readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku)
+
+        var named = readZoneTemps(cpuThermalZones)
+        if (named.isEmpty()) named = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
+        if (named.isEmpty()) {
+            named = readZoneTemps(socThermalZones)
+            if (named.isEmpty()) named = readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku)
         }
-        if (temps.isNotEmpty()) {
-            cachedCpuTemp = temps.maxOrNull()?.takeIf { it in 5.0..125.0 }
+        if (named.isNotEmpty()) {
+            cachedCpuTemp = named.maxOrNull()?.takeIf { it in 5.0..125.0 }
+            thermalDebugText = "cpu zones ${cpuThermalZones.size}/${allThermalZones.size}"
             return cachedCpuTemp
         }
 
-        // Last resort on Samsung: ThermalService still reports zone temps via dumpsys.
-        if (privileged && (lastCpuFallbackMs == 0L || nowMs - lastCpuFallbackMs >= 10_000L)) {
-            lastCpuFallbackMs = nowMs
+        if (privileged && (cachedDumpMs == 0L || nowMs - cachedDumpMs >= 10_000L)) {
+            cachedDumpMs = nowMs
+            cachedDumpCpuTemp = null
             for (cmd in arrayOf("dumpsys thermalservice", "dumpsys thermal")) {
                 val dump = runPrivilegedCommand(cmd, hasRoot, hasShizuku) ?: continue
                 val parsed = parseThermalDump(dump).filter { it.second in 5.0..125.0 }
@@ -322,10 +408,21 @@ object BatteryHelper {
                 val soc = parsed.filter { thermalTier(it.first) == 1 }
                 val chosen = if (cpu.isNotEmpty()) cpu else soc
                 if (chosen.isNotEmpty()) {
-                    cachedCpuTemp = chosen.maxOf { it.second }
-                    return cachedCpuTemp
+                    cachedDumpCpuTemp = chosen.maxOf { it.second }
+                    break
                 }
             }
+        }
+        if (privileged && cachedDumpCpuTemp != null && nowMs - cachedDumpMs < 20_000L) {
+            cachedCpuTemp = cachedDumpCpuTemp
+            thermalDebugText = "thermal service"
+            return cachedCpuTemp
+        }
+
+        val heuristic = heuristicCpuTemp(batteryTemp, hasRoot, hasShizuku)
+        if (heuristic != null) {
+            cachedCpuTemp = heuristic
+            return cachedCpuTemp
         }
         return cachedCpuTemp
     }
@@ -514,7 +611,7 @@ object BatteryHelper {
             cachedUsbReading = null
         }
         val usbReading = readUsbReadingCached(hasRoot, hasShizuku, isPlugged, nowMs)
-        val cpuTemp = readCpuTempCached(hasRoot, hasShizuku, nowMs)
+        val cpuTemp = readCpuTempCached(hasRoot, hasShizuku, temp, nowMs)
         val vbusVolt = usbReading.vbusVolt
         val powerVolt = usbReading.powerVolt
         val usbAmp = usbReading.amp
@@ -757,6 +854,7 @@ object BatteryHelper {
             level = pct,
             temp = temp,
             cpuTemp = cpuTemp,
+            thermalDebug = thermalDebugText,
             sourceText = sourceText,
             healthText = healthText,
             cyclesText = cachedCyclesText,
