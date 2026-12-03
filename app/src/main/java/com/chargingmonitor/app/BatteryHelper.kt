@@ -76,6 +76,7 @@ object BatteryHelper {
 
     private var cachedCpuTemp: Double? = null
     private var lastCpuTempReadMs = 0L
+    private var lastCpuFallbackMs = 0L
 
     private fun normalizeUsbVoltage(raw: Long): Double = when {
         raw > 100000 -> raw / 1_000_000.0
@@ -175,8 +176,22 @@ object BatteryHelper {
             t.contains("core")
     }
 
+    private fun parseThermalDump(dump: String): List<Pair<String, Double>> {
+        val valueRegex = Regex("""mValue=([-+]?[0-9]*\.?[0-9]+)""")
+        val nameRegex = Regex("""mName=([^,}]+)""")
+        val result = mutableListOf<Pair<String, Double>>()
+        dump.lines().forEach { line ->
+            if (!line.contains("mValue") || !line.contains("mName")) return@forEach
+            val value = valueRegex.find(line)?.groupValues?.get(1)?.toDoubleOrNull() ?: return@forEach
+            val name = nameRegex.find(line)?.groupValues?.get(1)?.trim()?.trim('"') ?: return@forEach
+            val celsius = if (value > 1000.0) value / 1000.0 else value
+            if (name.isNotEmpty() && celsius in 1.0..150.0) result.add(name to celsius)
+        }
+        return result
+    }
+
     // CPU temp is read from thermal zones. Direct reads work on many devices even
-    // without root; privileged shell is only a fallback and is throttled.
+    // without root; privileged shell + ThermalService dump are fallbacks.
     private fun readCpuTempCached(hasRoot: Boolean, hasShizuku: Boolean, nowMs: Long): Double? {
         if (lastCpuTempReadMs != 0L && nowMs - lastCpuTempReadMs < 2000L) {
             return cachedCpuTemp
@@ -191,26 +206,47 @@ object BatteryHelper {
         }
         zones?.forEach { zone ->
             try {
-                val typeFile = File(zone, "type")
                 val tempFile = File(zone, "temp")
-                if (typeFile.canRead() && tempFile.canRead()) {
-                    val type = typeFile.readText().trim()
-                    val raw = tempFile.readText().trim().toLongOrNull() ?: return@forEach
-                    normalizeThermal(raw)?.let { readings.add(type to it) }
+                if (!tempFile.canRead()) return@forEach
+                val raw = tempFile.readText().trim().toLongOrNull() ?: return@forEach
+                val type = try {
+                    File(zone, "type").takeIf { it.canRead() }?.readText()?.trim().orEmpty()
+                } catch (_: Exception) {
+                    ""
                 }
+                normalizeThermal(raw)?.let { readings.add(type.ifEmpty { zone.name } to it) }
             } catch (_: Exception) {
             }
         }
 
         if (readings.isEmpty() && (hasRoot || hasShizuku)) {
-            val cmd = "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \$z/type 2>/dev/null); v=\$(cat \$z/temp 2>/dev/null); echo \"\$t:\$v\"; done"
+            val cmd = "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \"\$z/type\" 2>/dev/null); v=\$(cat \"\$z/temp\" 2>/dev/null); echo \"\$z|\$t|\$v\"; done"
             val out = runPrivilegedCommand(cmd, hasRoot, hasShizuku)
             out?.lines()?.forEach { line ->
-                val separator = line.lastIndexOf(':')
-                if (separator <= 0) return@forEach
-                val type = line.substring(0, separator).trim()
-                val raw = line.substring(separator + 1).trim().toLongOrNull() ?: return@forEach
+                val parts = line.split("|", limit = 3)
+                if (parts.size < 3) return@forEach
+                val zonePath = parts[0].trim()
+                val type = parts[1].trim().ifEmpty { File(zonePath).name }
+                val raw = parts[2].trim().toLongOrNull() ?: return@forEach
                 normalizeThermal(raw)?.let { readings.add(type to it) }
+            }
+        }
+
+        // Samsung often blocks direct thermal_zone reads for shell; ThermalService
+        // still exposes zone temperatures through dumpsys.
+        if (readings.none { isCpuThermalType(it.first) } && (hasRoot || hasShizuku)) {
+            // Don't spawn dumpsys every 2s on Samsung; the dump fallback changes slowly.
+            if (lastCpuFallbackMs != 0L && nowMs - lastCpuFallbackMs < 10000L) {
+                return cachedCpuTemp
+            }
+            lastCpuFallbackMs = nowMs
+            for (cmd in arrayOf("dumpsys thermalservice", "dumpsys thermal")) {
+                val dump = runPrivilegedCommand(cmd, hasRoot, hasShizuku) ?: continue
+                val parsed = parseThermalDump(dump)
+                if (parsed.isNotEmpty()) {
+                    readings.addAll(parsed)
+                    if (parsed.any { isCpuThermalType(it.first) }) break
+                }
             }
         }
 
@@ -626,7 +662,7 @@ object BatteryHelper {
             isAc -> "AC Charger"
             isUsbPc -> "USB PC"
             isWireless -> "Wireless"
-            else -> "Baterai"
+            else -> "Battery"
         }
 
         val healthText = when (health) {
