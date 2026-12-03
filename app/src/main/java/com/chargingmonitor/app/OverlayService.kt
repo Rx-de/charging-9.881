@@ -276,7 +276,8 @@ class OverlayService : Service() {
                 else -> tvWatt.setTextColor(Color.parseColor("#4FC3F7"))
             }
             tvDetails.text = String.format("%.2f V | %.2f A | PPS: %s", info.voltage, info.currentAmp, info.vbusShort)
-            tvLevelTemp.text = "${info.level}% | ${String.format("%.1f", info.temp)} °C"
+            val cpuTempText = info.cpuTemp?.let { String.format("%.1f °C", it) } ?: "N/A"
+            tvLevelTemp.text = "${info.level}% | CPU $cpuTempText"
             if (overlayView.visibility != View.VISIBLE) overlayView.visibility = View.VISIBLE
         } catch (_: Exception) {
         }
