@@ -443,7 +443,7 @@ object BatteryHelper {
         hasShizuku: Boolean
     ): List<Pair<String, Double>> {
         val ordered = allThermalZones.sortedBy { zoneIndex(File(it).name) }
-        var pairs = readZonePairs(ordered)
+        var pairs = readZonePairs(ordered).toMutableList()
         if (pairs.isEmpty() && (hasRoot || hasShizuku)) {
             val out = runPrivilegedCommand(
                 "for z in /sys/class/thermal/thermal_zone*; do v=\$(cat \"\$z/temp\" 2>/dev/null); echo \"\$z|\$v\"; done",
@@ -456,7 +456,7 @@ object BatteryHelper {
                 val raw = parts[1].trim().toLongOrNull() ?: return@forEach
                 normalizeThermal(raw)?.let { pairs.add(parts[0].trim() to it) }
             }
-            pairs = pairs.sortedBy { zoneIndex(File(it.first).name) }
+            pairs = pairs.sortedBy { zoneIndex(File(it.first).name) }.toMutableList()
         }
         return pairs
     }
