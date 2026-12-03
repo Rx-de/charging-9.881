@@ -77,6 +77,9 @@ object BatteryHelper {
     private var cachedCpuTemp: Double? = null
     private var lastCpuTempReadMs = 0L
     private var lastCpuFallbackMs = 0L
+    private var cpuThermalZones: List<String> = emptyList()
+    private var socThermalZones: List<String> = emptyList()
+    private var lastThermalMapMs = 0L
 
     private fun normalizeUsbVoltage(raw: Long): Double = when {
         raw > 100000 -> raw / 1_000_000.0
@@ -84,13 +87,14 @@ object BatteryHelper {
         else -> raw.toDouble()
     }
 
-    private fun normalizeUsbCurrent(raw: Long): Double {
-        val value = abs(raw)
-        return when {
-            value >= 100000L -> value / 1_000_000.0
-            value >= 100L -> value / 1000.0
-            else -> value.toDouble()
-        }
+    private fun normalizeUsbCurrent(raw: Long): Double? {
+        val value = abs(raw).toDouble()
+        if (value <= 0.0) return null
+        // Nodes report amps, milliamps or microamps depending on the vendor and even
+        // per supply. Try every scale and keep the plausibly largest one: a tiny
+        // microamp value must not be read as milliamps (0.025 A -> 25 A -> 225 W).
+        val candidates = listOf(value / 1_000_000.0, value / 1000.0, value)
+        return candidates.filter { it in 0.01..12.0 }.maxOrNull()
     }
 
     // Throttled because denied sysfs nodes are retried through su/Shizuku commands.
@@ -108,6 +112,7 @@ object BatteryHelper {
 
         var vbusVolt: Double? = null
         var powerVolt: Double? = null
+        var powerVoltDir: String? = null
         val voltPaths = arrayOf(
             "/sys/class/power_supply/usb/voltage_now",
             "/sys/class/power_supply/main/voltage_now",
@@ -120,30 +125,41 @@ object BatteryHelper {
             val raw = readSysfsNode(path, hasRoot, hasShizuku)?.toLongOrNull() ?: continue
             if (raw <= 0) continue
             val normalized = normalizeUsbVoltage(raw)
+            if (normalized !in 2.5..30.0) continue
             if (vbusVolt == null) vbusVolt = normalized
             // voltage_max is a negotiated ceiling, not the live VBUS used for power.
-            if (!path.contains("voltage_max") && powerVolt == null) powerVolt = normalized
+            if (!path.contains("voltage_max") && powerVolt == null) {
+                powerVolt = normalized
+                powerVoltDir = File(path).parent
+            }
             if (vbusVolt != null && powerVolt != null) break
         }
 
         var amp: Double? = null
         if (powerVolt != null) {
-            val currentPaths = arrayOf(
-                "/sys/class/power_supply/usb/current_now",
-                "/sys/class/power_supply/usb/input_current_now",
-                "/sys/class/power_supply/pd/current_now",
-                "/sys/class/power_supply/pps/current_now",
-                "/sys/class/power_supply/dc/current_now",
-                "/sys/class/power_supply/battery/input_current_now",
-                "/sys/class/power_supply/main/current_now"
+            val currentPaths = mutableListOf<String>()
+            // Prefer the current node of the same supply that gave us the voltage,
+            // otherwise a 9 V VBUS could get multiplied by a 4.4 V battery current.
+            if (powerVoltDir != null) {
+                currentPaths.add("$powerVoltDir/current_now")
+                currentPaths.add("$powerVoltDir/input_current_now")
+            }
+            currentPaths.addAll(
+                arrayOf(
+                    "/sys/class/power_supply/usb/current_now",
+                    "/sys/class/power_supply/usb/input_current_now",
+                    "/sys/class/power_supply/pd/current_now",
+                    "/sys/class/power_supply/pps/current_now",
+                    "/sys/class/power_supply/dc/current_now",
+                    "/sys/class/power_supply/main/current_now",
+                    "/sys/class/power_supply/battery/input_current_now"
+                )
             )
-            for (path in currentPaths) {
+            for (path in currentPaths.distinct()) {
                 val raw = readSysfsNode(path, hasRoot, hasShizuku)?.toLongOrNull() ?: continue
-                val normalized = normalizeUsbCurrent(raw)
-                if (normalized > 0.005) {
-                    amp = normalized
-                    break
-                }
+                val normalized = normalizeUsbCurrent(raw) ?: continue
+                amp = normalized
+                break
             }
         }
 
@@ -164,16 +180,27 @@ object BatteryHelper {
         return celsius.takeIf { it in 1.0..150.0 }
     }
 
-    private fun isCpuThermalType(type: String): Boolean {
+    // Substring list of thermal zones that are never the CPU (battery, charger,
+    // GPU, display, modem ...). Vendor names are inconsistent, hence substrings.
+    private val nonCpuThermalTokens = arrayOf(
+        "gpu", "battery", "batt", "charger", "chg", "usb", "disp", "modem", "wifi",
+        "camera", "flash", "case", "ambient", "ntc", "quiet", "xo", "spkr", "ifpmic",
+        "vbat", "skin", "pmic", "back", "pa_", "pa-", "_pa", "power_amp", "ldo", "smb"
+    )
+
+    // 2 = real CPU/cluster sensor, 1 = generic SoC/AP sensor, 0 = not the CPU.
+    private fun thermalTier(type: String): Int {
+        if (type.isBlank()) return 0
         val t = type.lowercase()
-        if (t.contains("gpu") || t.contains("battery") || t.contains("charger") ||
-            t.contains("usb") || t.contains("pa") || t.contains("back")) {
-            return false
-        }
-        return t.contains("cpu") || t.contains("soc") || t.contains("ap") ||
-            t.contains("cluster") || t.contains("tsens") || t.contains("exynos") ||
-            t.contains("mtkts") || t.contains("big") || t.contains("little") ||
-            t.contains("core")
+        if (nonCpuThermalTokens.any { t.contains(it) }) return 0
+        val cpuTokens = arrayOf(
+            "cpu", "core", "cluster", "tsens", "cpuss", "big", "little", "mid",
+            "prime", "gold", "silver"
+        )
+        if (cpuTokens.any { t.contains(it) }) return 2
+        val socTokens = arrayOf("soc", "apc", "ap-", "ap_", "_ap", "exynos", "mtk")
+        if (socTokens.any { t.contains(it) }) return 1
+        return 0
     }
 
     private fun parseThermalDump(dump: String): List<Pair<String, Double>> {
@@ -190,82 +217,116 @@ object BatteryHelper {
         return result
     }
 
-    // CPU temp is read from thermal zones. Direct reads work on many devices even
-    // without root; privileged shell + ThermalService dump are fallbacks.
+    private fun refreshThermalZoneMap(hasRoot: Boolean, hasShizuku: Boolean) {
+        val zones = try {
+            File("/sys/class/thermal")
+                .listFiles { f -> f.name.startsWith("thermal_zone") }
+                ?.sortedBy { it.name }
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (zones.isEmpty()) return
+
+        val map = linkedMapOf<String, String>()
+        val unknown = mutableListOf<File>()
+        zones.forEach { zone ->
+            val type = try {
+                File(zone, "type").readText().trim()
+            } catch (_: Exception) {
+                ""
+            }
+            if (type.isEmpty()) unknown.add(zone) else map[zone.absolutePath] = type
+        }
+
+        // Zone types are static, so a single shell round-trip labels every zone and
+        // the 2s refresh afterwards only reads temp files (works without root).
+        if (unknown.isNotEmpty() && (hasRoot || hasShizuku)) {
+            val out = runPrivilegedCommand(
+                "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \"\$z/type\" 2>/dev/null); echo \"\$z|\$t\"; done",
+                hasRoot,
+                hasShizuku
+            )
+            out?.lines()?.forEach { line ->
+                val parts = line.split("|", limit = 2)
+                if (parts.size < 2) return@forEach
+                val type = parts[1].trim()
+                if (type.isNotEmpty()) map[parts[0].trim()] = type
+            }
+        }
+
+        if (map.isEmpty()) return
+        cpuThermalZones = map.filterValues { thermalTier(it) == 2 }.keys.toList()
+        socThermalZones = map.filterValues { thermalTier(it) == 1 }.keys.toList()
+    }
+
+    private fun readZoneTemps(paths: List<String>): List<Double> =
+        paths.mapNotNull { path ->
+            try {
+                val raw = File(path, "temp").readText().trim().toLongOrNull()
+                    ?: return@mapNotNull null
+                normalizeThermal(raw)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    private fun readZoneTempsPrivileged(
+        paths: List<String>,
+        hasRoot: Boolean,
+        hasShizuku: Boolean
+    ): List<Double> {
+        if (paths.isEmpty()) return emptyList()
+        val cmd = paths.joinToString("; ") { "cat \"$it/temp\" 2>/dev/null" }
+        val out = runPrivilegedCommand(cmd, hasRoot, hasShizuku) ?: return emptyList()
+        return out.lines().mapNotNull { line ->
+            val raw = line.trim().toLongOrNull() ?: return@mapNotNull null
+            normalizeThermal(raw)
+        }
+    }
+
+    // CPU temp like AnTuTu: read thermal_zone*/temp and keep only CPU clusters by
+    // zone type. Types are resolved once (direct, then shell); an unreadable "type"
+    // file must never make us guess an arbitrary sensor and show a wrong number.
     private fun readCpuTempCached(hasRoot: Boolean, hasShizuku: Boolean, nowMs: Long): Double? {
         if (lastCpuTempReadMs != 0L && nowMs - lastCpuTempReadMs < 2000L) {
             return cachedCpuTemp
         }
         lastCpuTempReadMs = nowMs
 
-        val readings = mutableListOf<Pair<String, Double>>()
-        val zones = try {
-            File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") }
-        } catch (_: Exception) {
-            null
-        }
-        zones?.forEach { zone ->
-            try {
-                val tempFile = File(zone, "temp")
-                if (!tempFile.canRead()) return@forEach
-                val raw = tempFile.readText().trim().toLongOrNull() ?: return@forEach
-                val type = try {
-                    File(zone, "type").takeIf { it.canRead() }?.readText()?.trim().orEmpty()
-                } catch (_: Exception) {
-                    ""
-                }
-                normalizeThermal(raw)?.let { readings.add(type.ifEmpty { zone.name } to it) }
-            } catch (_: Exception) {
-            }
+        val needMap = lastThermalMapMs == 0L ||
+            (cpuThermalZones.isEmpty() && socThermalZones.isEmpty() && nowMs - lastThermalMapMs >= 60_000L)
+        if (needMap) {
+            lastThermalMapMs = nowMs
+            refreshThermalZoneMap(hasRoot, hasShizuku)
         }
 
-        if (readings.isEmpty() && (hasRoot || hasShizuku)) {
-            val cmd = "for z in /sys/class/thermal/thermal_zone*; do t=\$(cat \"\$z/type\" 2>/dev/null); v=\$(cat \"\$z/temp\" 2>/dev/null); echo \"\$z|\$t|\$v\"; done"
-            val out = runPrivilegedCommand(cmd, hasRoot, hasShizuku)
-            out?.lines()?.forEach { line ->
-                val parts = line.split("|", limit = 3)
-                if (parts.size < 3) return@forEach
-                val zonePath = parts[0].trim()
-                val type = parts[1].trim().ifEmpty { File(zonePath).name }
-                val raw = parts[2].trim().toLongOrNull() ?: return@forEach
-                normalizeThermal(raw)?.let { readings.add(type to it) }
-            }
+        val privileged = hasRoot || hasShizuku
+        var temps = readZoneTemps(cpuThermalZones)
+        if (temps.isEmpty()) temps = readZoneTempsPrivileged(cpuThermalZones, hasRoot, hasShizuku)
+        if (temps.isEmpty()) {
+            temps = readZoneTemps(socThermalZones)
+            if (temps.isEmpty()) temps = readZoneTempsPrivileged(socThermalZones, hasRoot, hasShizuku)
+        }
+        if (temps.isNotEmpty()) {
+            cachedCpuTemp = temps.maxOrNull()?.takeIf { it in 5.0..125.0 }
+            return cachedCpuTemp
         }
 
-        // Samsung often blocks direct thermal_zone reads for shell; ThermalService
-        // still exposes zone temperatures through dumpsys.
-        if (readings.none { isCpuThermalType(it.first) } && (hasRoot || hasShizuku)) {
-            // Don't spawn dumpsys every 2s on Samsung; the dump fallback changes slowly.
-            if (lastCpuFallbackMs != 0L && nowMs - lastCpuFallbackMs < 10000L) {
-                return cachedCpuTemp
-            }
+        // Last resort on Samsung: ThermalService still reports zone temps via dumpsys.
+        if (privileged && (lastCpuFallbackMs == 0L || nowMs - lastCpuFallbackMs >= 10_000L)) {
             lastCpuFallbackMs = nowMs
             for (cmd in arrayOf("dumpsys thermalservice", "dumpsys thermal")) {
                 val dump = runPrivilegedCommand(cmd, hasRoot, hasShizuku) ?: continue
-                val parsed = parseThermalDump(dump)
-                if (parsed.isNotEmpty()) {
-                    readings.addAll(parsed)
-                    if (parsed.any { isCpuThermalType(it.first) }) break
+                val parsed = parseThermalDump(dump).filter { it.second in 5.0..125.0 }
+                val cpu = parsed.filter { thermalTier(it.first) == 2 }
+                val soc = parsed.filter { thermalTier(it.first) == 1 }
+                val chosen = if (cpu.isNotEmpty()) cpu else soc
+                if (chosen.isNotEmpty()) {
+                    cachedCpuTemp = chosen.maxOf { it.second }
+                    return cachedCpuTemp
                 }
             }
         }
-
-        if (readings.isEmpty()) {
-            cachedCpuTemp = null
-            return null
-        }
-
-        val cpuReadings = readings.filter { isCpuThermalType(it.first) }
-        val pool = if (cpuReadings.isNotEmpty()) {
-            cpuReadings
-        } else {
-            readings.filter { (type, _) ->
-                val t = type.lowercase()
-                !t.contains("gpu") && !t.contains("battery") && !t.contains("charger") &&
-                    !t.contains("usb") && !t.contains("pa") && !t.contains("back")
-            }
-        }
-        cachedCpuTemp = pool.maxOfOrNull { it.second }?.takeIf { it in 1.0..150.0 }
         return cachedCpuTemp
     }
 
@@ -458,7 +519,9 @@ object BatteryHelper {
         val powerVolt = usbReading.powerVolt
         val usbAmp = usbReading.amp
         val rawUsbWatt = if (isPlugged && powerVolt != null && usbAmp != null && usbAmp > 0) {
-            powerVolt * usbAmp
+            val product = powerVolt * usbAmp
+            // Reject impossible products instead of showing e.g. 300 W from a bad node.
+            if (product in 0.05..150.0) product else null
         } else {
             null
         }
